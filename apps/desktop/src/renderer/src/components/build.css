@@ -1,0 +1,166 @@
+/* Building and saving (components/Build.tsx). */
+.draft-bar {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  margin: 0 0 10px;
+  border-radius: 10px;
+  border: 1px solid #f0b429;
+  background: color-mix(in srgb, #f0b429 14%, var(--panel, #fff));
+  font-size: 13px;
+}
+/* Full-height sheet views start below the bar. */
+.canvas:has(> .draft-bar) > .sheet-full {
+  top: 64px;
+}
+.canvas > .draft-bar {
+  margin: 12px 12px 0;
+}
+.tab.removed-tab {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+.draft-bar.quiet {
+  border-color: var(--line, #d0d5dd);
+  background: var(--panel, #fff);
+}
+.draft-bar.auto {
+  border-color: #d64545;
+  background: color-mix(in srgb, #d64545 10%, var(--panel, #fff));
+}
+.draft-bar .spacer,
+.save-dialog .spacer,
+.draft-review .spacer {
+  flex: 1;
+}
+.draft-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #f0b429;
+  flex: none;
+}
+.draft-text {
+  min-width: 0;
+}
+.draft-note {
+  color: var(--warn, #b54708);
+}
+.build-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.build-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: color-mix(in srgb, #f0b429 25%, transparent);
+  color: inherit;
+}
+.build-dirty {
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--warn, #b54708);
+}
+.tab.draft-tab {
+  font-style: italic;
+  border-bottom: 2px dashed #f0b429;
+}
+.tab.has-draft::after {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 5px;
+  border-radius: 50%;
+  background: #f0b429;
+  vertical-align: middle;
+}
+/* Draft cells in sheet views: an amber inset ring that survives workbook fills. */
+.ag-cell.cell-draft {
+  box-shadow: inset 0 0 0 2px #f0b429 !important;
+}
+.modal.draft-review,
+.modal.save-dialog {
+  width: min(860px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.draft-review-body,
+.save-body {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+}
+.draft-review h4 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+.draft-changes,
+.draft-steps,
+.save-losses,
+.draft-notes {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+.draft-changes {
+  list-style: none;
+  padding-left: 0;
+}
+.draft-changes > li {
+  margin: 4px 0;
+}
+.draft-steps {
+  color: var(--muted, #667085);
+  font-size: 12px;
+  padding-left: 26px;
+}
+.draft-diff {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.draft-diff th,
+.draft-diff td {
+  text-align: left;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line, #eaecf0);
+  vertical-align: top;
+}
+.draft-diff td.neg {
+  color: var(--neg, #d92d20);
+}
+.draft-formula {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted, #667085);
+  word-break: break-all;
+}
+.draft-warn {
+  color: var(--warn, #b54708);
+}
+.save-losses li {
+  margin: 3px 0;
+}
+.build-toast {
+  position: fixed;
+  bottom: 40px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--fg, #101828);
+  color: var(--bg, #fff);
+  font-size: 13px;
+  z-index: 50;
+}

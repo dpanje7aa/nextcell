@@ -1,0 +1,12 @@
+node_modules/
+dist/
+out/
+.DS_Store
+*.log
+test-results/
+playwright-report/
+
+# local scratch
+*.tmp.ts
+.env
+.env.*

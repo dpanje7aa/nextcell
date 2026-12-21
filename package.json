@@ -1,0 +1,12 @@
+{
+  "name": "nextcell",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "test": "pnpm -r test",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "license": "MIT",
+  "description": "Turn an Excel workbook into a verified, live dashboard built by your own AI agent."
+}

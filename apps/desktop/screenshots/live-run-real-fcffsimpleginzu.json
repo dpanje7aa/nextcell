@@ -1,0 +1,138 @@
+{
+  "components": [
+    "section-1:section:DCF Valuation (FCFF)",
+    "kpi-1:kpi:Value per share",
+    "kpi-2:kpi:Price as % of value",
+    "kpi-3:kpi:Value of equity",
+    "kpi-4:kpi:Value of operating assets",
+    "chart-1:chart:Revenues and EBIT",
+    "chart-2:chart:EBIT(1-t), reinvestment and FCFF",
+    "table-1:table:10-year forecast",
+    "table-2:table:From cash flows to value per share",
+    "chart-3:chart:Operating value: terminal vs next 10 years",
+    "inputPanel-1:inputPanel:Value drivers",
+    "table-3:table:Diagnostics: forecasts vs history and industry",
+    "parityBadge-1:parityBadge:"
+  ],
+  "costUsd": 0.5237782000000001,
+  "permissionDenials": 0,
+  "isError": false,
+  "numTurns": 23,
+  "durationMs": 48753,
+  "tools": [
+    "inspect_workbook",
+    "get_parity_report",
+    "get_vba_inventory",
+    "read_range",
+    "read_range",
+    "read_range",
+    "read_range",
+    "read_range",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "add_component",
+    "report"
+  ],
+  "toolErrors": 0,
+  "errors": [],
+  "toolResultChars": [
+    {
+      "tool": "inspect_workbook",
+      "chars": 10876
+    },
+    {
+      "tool": "get_parity_report",
+      "chars": 154
+    },
+    {
+      "tool": "get_vba_inventory",
+      "chars": 51
+    },
+    {
+      "tool": "read_range",
+      "chars": 2385
+    },
+    {
+      "tool": "read_range",
+      "chars": 2512
+    },
+    {
+      "tool": "read_range",
+      "chars": 976
+    },
+    {
+      "tool": "read_range",
+      "chars": 1665
+    },
+    {
+      "tool": "read_range",
+      "chars": 2643
+    },
+    {
+      "tool": "add_component",
+      "chars": 72
+    },
+    {
+      "tool": "add_component",
+      "chars": 63
+    },
+    {
+      "tool": "add_component",
+      "chars": 63
+    },
+    {
+      "tool": "add_component",
+      "chars": 63
+    },
+    {
+      "tool": "add_component",
+      "chars": 63
+    },
+    {
+      "tool": "add_component",
+      "chars": 67
+    },
+    {
+      "tool": "add_component",
+      "chars": 67
+    },
+    {
+      "tool": "add_component",
+      "chars": 69
+    },
+    {
+      "tool": "add_component",
+      "chars": 69
+    },
+    {
+      "tool": "add_component",
+      "chars": 68
+    },
+    {
+      "tool": "add_component",
+      "chars": 78
+    },
+    {
+      "tool": "add_component",
+      "chars": 68
+    },
+    {
+      "tool": "add_component",
+      "chars": 80
+    },
+    {
+      "tool": "report",
+      "chars": 52
+    }
+  ]
+}

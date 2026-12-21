@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "title": "Portfolio overview",
+  "layout": [
+    { "id": "sec-1", "x": 0, "y": 0, "w": 12, "h": 1 },
+    { "id": "kpi-nav", "x": 0, "y": 1, "w": 3, "h": 3 },
+    { "id": "kpi-ret", "x": 3, "y": 1, "w": 3, "h": 3 },
+    { "id": "kpi-excess", "x": 6, "y": 1, "w": 3, "h": 3 },
+    { "id": "parity", "x": 9, "y": 1, "w": 3, "h": 3 },
+    { "id": "tbl-holdings", "x": 0, "y": 4, "w": 7, "h": 8 },
+    { "id": "chart-monthly", "x": 7, "y": 4, "w": 5, "h": 8 },
+    { "id": "inputs", "x": 0, "y": 12, "w": 4, "h": 6 },
+    { "id": "note", "x": 4, "y": 12, "w": 8, "h": 3 },
+    { "id": "sheet-summary", "x": 4, "y": 15, "w": 8, "h": 7 }
+  ],
+  "components": [
+    { "id": "sec-1", "type": "section", "title": "Portfolio", "binding": null, "options": { "subtitle": "Live from Portfolio.xlsx" } },
+    { "id": "kpi-nav", "type": "kpi", "title": "Total NAV", "binding": "TotalNAV", "options": { "format": "currency", "caption": "Sum of market values" } },
+    { "id": "kpi-ret", "type": "kpi", "title": "Portfolio return", "binding": "Summary!B4", "options": { "compareTo": "Inputs!B5", "compareLabel": "vs benchmark", "sparkline": "Monthly!D2:D13" } },
+    { "id": "kpi-excess", "type": "kpi", "title": "Excess return", "binding": "Summary!B5", "options": {} },
+    { "id": "parity", "type": "parityBadge", "title": "Formula parity", "binding": null, "options": {} },
+    { "id": "tbl-holdings", "type": "table", "title": "Holdings", "binding": "Holdings!A1:F10", "options": { "totalsRow": true, "editableColumns": ["B", "C"] } },
+    { "id": "chart-monthly", "type": "chart", "title": "Monthly returns", "binding": "Monthly!A1:C13", "options": { "chartType": "bar" } },
+    { "id": "inputs", "type": "inputPanel", "title": "Assumptions", "binding": "Inputs!A2:B5", "options": {} },
+    { "id": "note", "type": "text", "title": "Notes", "binding": null, "options": { "markdown": "**IRR** uses `XIRR`, which the calc core does not support yet.\n\n- RefreshPrices (VBA) calls the network and is not run.", "tone": "note" } },
+    { "id": "sheet-summary", "type": "sheetView", "title": "Summary sheet", "binding": "Summary", "options": {} }
+  ]
+}
