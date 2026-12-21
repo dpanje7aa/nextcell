@@ -3,11 +3,12 @@
  * the file — cached values, formulas, defined names, date system — without
  * going through the calculation engine.
  */
+import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { unzipSync } from 'fflate';
 import { cellKey, colToNum, formatCell, parseArea, parseCell } from '../refs.js';
-import { shiftFormula } from '../formula/tokenizer.js';
-import { child, children, decodeOoxmlEscapes, descendants, parseXml, type XmlElement } from './xml.js';
+import { compileShift } from '../formula/tokenizer.js';
+import { child, children, decodeEntities, decodeOoxmlEscapes, descendants, parseAttrs, parseXml, type XmlElement } from './xml.js';
 
 export type RawValue =
   | { type: 'number'; value: number }
@@ -188,13 +189,25 @@ export function readXlsx(path: string): RawWorkbook {
   return readXlsxBytes(new Uint8Array(readFileSync(path)), path);
 }
 
-export function readXlsxBytes(bytes: Uint8Array, path = '<memory>'): RawWorkbook {
+export interface ReadOptions {
+  /** Parse sheets with the general XML tree parser (slow, memory-hungry); the reference the byte scanner is tested against. */
+  dom?: boolean;
+  /** Called before each sheet is read. */
+  onSheet?: (index: number, total: number, name: string) => void;
+}
+
+export function readXlsxBytes(bytes: Uint8Array, path = '<memory>', opts: ReadOptions = {}): RawWorkbook {
   let files: Record<string, Uint8Array>;
   try {
     files = unzipSync(bytes);
   } catch (e) {
     throw new Error(`${path} is not a valid xlsx/xlsm (zip) file: ${(e as Error).message}`);
   }
+  return readXlsxFiles(files, path, opts);
+}
+
+/** Reads an already unzipped package (part path -> bytes). */
+export function readXlsxFiles(files: Record<string, Uint8Array>, path = '<memory>', opts: ReadOptions = {}): RawWorkbook {
   const get = (p: string) => files[p];
   const text = (p: string) => {
     const d = get(p);
@@ -238,7 +251,8 @@ export function readXlsxBytes(bytes: Uint8Array, path = '<memory>'): RawWorkbook
 
   const sheets: RawSheet[] = [];
   const allTables: RawTable[] = [];
-  for (const s of children(child(workbookEl, 'sheets'), 'sheet')) {
+  const sheetEls = children(child(workbookEl, 'sheets'), 'sheet');
+  for (const s of sheetEls) {
     const rid = s.attrs.id ?? s.attrs['r:id'] ?? '';
     const rel = wbRels.get(rid);
     const target = rel?.target ?? '';
@@ -257,10 +271,20 @@ export function readXlsxBytes(bytes: Uint8Array, path = '<memory>'): RawWorkbook
     };
     sheets.push(sheet);
     if (kind === 'chartsheet' || !target) continue;
-    const xml = text(target);
-    if (!xml) continue;
-    sheet.rawValueElementCount = (xml.match(/<(?:[A-Za-z0-9_]+:)?v(?:\s[^>]*)?\/?>/g) ?? []).length;
-    readSheetXml(xml, sheet, sharedStrings, date1904);
+    const data = get(target);
+    if (!data || !data.length) continue;
+    opts.onSheet?.(sheets.length - 1, sheetEls.length, sheet.name);
+    if (opts.dom || !readSheetBytes(data, sheet, sharedStrings, date1904)) {
+      // General path: prefixed element names, other encodings, or anything the scanner does not expect.
+      sheet.cells = new Map();
+      sheet.layout = emptyLayout();
+      const xml = decoder.decode(data);
+      const re = /<(?:[A-Za-z0-9_]+:)?v(?:\s[^>]*)?\/?>/g;
+      let n = 0;
+      while (re.exec(xml)) n++;
+      sheet.rawValueElementCount = n;
+      readSheetXml(xml, sheet, sharedStrings, date1904);
+    }
     // tables
     const sRels = readRels(files, target);
     for (const r of sRels.values()) {
@@ -345,10 +369,10 @@ function readSheetXml(xml: string, sheet: RawSheet, sst: string[], date1904: boo
   readLayout(ws, sheet.layout);
   const sheetData = child(ws, 'sheetData');
   if (!sheetData) return;
-  const sharedMasters = new Map<string, { formula: string; row: number; col: number }>();
+  const sharedMasters: SharedMasters = new Map();
   const pendingShared: RawCell[] = [];
   const sharedSi = new Map<RawCell, string>();
-  const arrays: Array<{ master: RawCell; area: ReturnType<typeof parseArea>; kind: 'array' | 'dataTable' }> = [];
+  const arrays: ArrayList = [];
   let rowNum = 0;
   for (const rowEl of children(sheetData, 'row')) {
     rowNum = rowEl.attrs.r !== undefined ? Number(rowEl.attrs.r) : rowNum + 1;
@@ -439,11 +463,21 @@ function readSheetXml(xml: string, sheet: RawSheet, sst: string[], date1904: boo
       sheet.cells.set(rk(rowNum, colNum), cell);
     }
   }
+  finishSheet(sheet, sharedMasters, pendingShared, sharedSi, arrays);
+}
+
+type SharedMasters = Map<string, { formula: string; row: number; col: number; shift?: (dRow: number, dCol: number) => string }>;
+type ArrayList = Array<{ master: RawCell; area: ReturnType<typeof parseArea>; kind: 'array' | 'dataTable' }>;
+
+/** Resolves shared-formula children and marks the cells covered by array / data-table formulas. */
+function finishSheet(sheet: RawSheet, sharedMasters: SharedMasters, pendingShared: RawCell[], sharedSi: Map<RawCell, string>, arrays: ArrayList): void {
   for (const cell of pendingShared) {
     const master = sharedMasters.get(sharedSi.get(cell)!);
     if (!master) { cell.orphanShared = true; continue; }
     try {
-      cell.formula = shiftFormula(master.formula, cell.row - master.row, cell.col - master.col);
+      // Tokenize the master once; every child is the same formula moved by its offset.
+      master.shift ??= compileShift(master.formula);
+      cell.formula = master.shift(cell.row - master.row, cell.col - master.col);
     } catch {
       cell.formula = master.formula;
     }
@@ -465,6 +499,289 @@ function readSheetXml(xml: string, sheet: RawSheet, sst: string[], date1904: boo
     }
   }
 }
+
+// ---------------------------------------------------------------- byte scanner
+const WS = (b: number) => b === 0x20 || b === 0x0a || b === 0x0d || b === 0x09;
+
+function countOf(buf: Buffer, pat: string): number {
+  let n = 0;
+  for (let i = buf.indexOf(pat); i >= 0; i = buf.indexOf(pat, i + pat.length)) n++;
+  return n;
+}
+
+/**
+ * Reads a worksheet part straight from its UTF-8 bytes: only the parts around <sheetData>
+ * become an XML tree, and the cells are scanned in place. A large sheet is never decoded
+ * into one string (so it is not limited by the engine's maximum string length) and no
+ * element tree is built for its cells. Returns false, having read nothing usable, when the
+ * part is not the plain form Excel writes (prefixed element names, another encoding,
+ * comments or unknown elements among the cells); the caller then uses the tree parser.
+ */
+function readSheetBytes(data: Uint8Array, sheet: RawSheet, sst: string[], date1904: boolean): boolean {
+  const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (buf[0] === 0xff || buf[0] === 0xfe || buf[0] === 0) return false; // UTF-16/32
+  const enc = /encoding\s*=\s*["']([^"']+)["']/i.exec(buf.toString('latin1', 0, Math.min(buf.length, 200)));
+  if (enc && !/^utf-?8$/i.test(enc[1]!)) return false;
+  const open = buf.indexOf('<sheetData');
+  if (open < 0) return false;
+  const afterName = buf[open + 10]!;
+  if (afterName !== 0x3e && afterName !== 0x2f && !WS(afterName)) return false;
+  const openEnd = buf.indexOf(0x3e, open);
+  if (openEnd < 0 || buf[openEnd - 1] === 0x2f) return false;
+  const close = buf.lastIndexOf('</sheetData>');
+  if (close < openEnd) return false;
+
+  const root = parseXml(buf.toString('utf8', 0, open) + '<sheetData/>' + buf.toString('utf8', close + 12));
+  const ws = root.children.find((c) => c.name === 'worksheet' || c.name === 'macrosheet' || c.name === 'dialogsheet');
+  if (!ws) return false;
+  sheet.dimension = child(ws, 'dimension')?.attrs.ref;
+  readLayout(ws, sheet.layout);
+  // Independent tally of <v> elements (the three forms an unprefixed <v> tag can take).
+  sheet.rawValueElementCount = countOf(buf, '<v>') + countOf(buf, '<v/>') + countOf(buf, '<v ');
+
+  const sharedMasters: SharedMasters = new Map();
+  const pendingShared: RawCell[] = [];
+  const sharedSi = new Map<RawCell, string>();
+  const arrays: ArrayList = [];
+  const cells = sheet.cells;
+  const end = close;
+  let p = openEnd + 1;
+  let rowNum = 0, colNum = 0;
+  let inRow = false, inCell = false;
+  // current cell
+  let cT: string | undefined, cS = -1, cCm = false, cSRaw: string | undefined;
+  let hasV = false, vStart = 0, vEnd = 0;
+  let hasIs = false, isText = '';
+  let hasF = false, fStart = 0, fEnd = 0, fAttrSrc = '';
+  let textOf_: 0 | 1 | 2 = 0; // 0 none, 1 inside <v>, 2 inside <f>
+  let firstV = false, firstF = false;
+
+  const finishCell = () => {
+    const cell: RawCell = { row: rowNum, col: colNum };
+    const t = cT;
+    if (t) cell.t = t;
+    if (cS >= 0) cell.styleIndex = cS;
+    else if (cSRaw !== undefined) cell.styleIndex = Number(cSRaw);
+    if (hasV) cell.hasV = true;
+    if (t === 'inlineStr') {
+      if (hasIs) cell.cached = { type: 'string', value: isText };
+      else if (hasV) cell.cached = { type: 'string', value: decodeOoxmlEscapes(decodeEntities(buf.toString('utf8', vStart, vEnd))) };
+    } else if (hasV) {
+      if (t === undefined || t === 'n') {
+        const s = decodeEntities(buf.toString('latin1', vStart, vEnd)).trim();
+        cell.cached = s !== '' ? { type: 'number', value: Number(s) } : { type: 'string', value: '' };
+      } else {
+        const raw = decodeEntities(buf.toString('utf8', vStart, vEnd));
+        switch (t) {
+          case 's':
+            cell.cached = { type: 'string', value: sst[Number(raw)] ?? '' };
+            break;
+          case 'str':
+            cell.cached = { type: 'string', value: decodeOoxmlEscapes(raw) };
+            break;
+          case 'b':
+            cell.cached = { type: 'boolean', value: raw.trim() === '1' || raw.trim().toLowerCase() === 'true' };
+            break;
+          case 'e':
+            cell.cached = { type: 'error', value: raw.trim() };
+            break;
+          case 'd':
+            cell.cached = { type: 'number', value: isoToSerial(raw.trim(), date1904) };
+            break;
+          default: {
+            const s = raw.trim();
+            cell.cached = s !== '' ? { type: 'number', value: Number(s) } : { type: 'string', value: '' };
+          }
+        }
+      }
+    }
+    if (hasF) {
+      const fa = fAttrSrc ? parseAttrs(fAttrSrc) : NO_ATTRS;
+      const ft = fa.t ?? 'normal';
+      const ftext = fEnd > fStart ? decodeEntities(buf.toString('utf8', fStart, fEnd)) : '';
+      if (ft === 'shared') {
+        cell.formulaKind = 'shared';
+        const si = fa.si ?? '';
+        if (fa.ref !== undefined && ftext.trim() !== '') {
+          sharedMasters.set(si, { formula: ftext, row: rowNum, col: colNum });
+          cell.formula = ftext;
+        } else {
+          pendingShared.push(cell);
+          sharedSi.set(cell, si);
+        }
+      } else if (ft === 'array') {
+        cell.formulaKind = 'array';
+        cell.formula = ftext;
+        cell.formulaRef = fa.ref ?? formatCell(rowNum, colNum);
+        if (cCm) cell.dynamicArray = true;
+        arrays.push({ master: cell, area: parseArea(cell.formulaRef), kind: 'array' });
+      } else if (ft === 'dataTable') {
+        cell.formulaKind = 'dataTable';
+        const r1 = fa.r1 ?? '';
+        const r2 = fa.r2 ?? '';
+        cell.formula = `TABLE(${fa.dtr === '1' || fa.dt2D === '1' ? r1 : ''},${fa.dt2D === '1' ? r2 : fa.dtr === '1' ? '' : r1})`;
+        cell.formulaRef = fa.ref ?? formatCell(rowNum, colNum);
+        arrays.push({ master: cell, area: parseArea(cell.formulaRef), kind: 'dataTable' });
+      } else if (ftext.trim() !== '') {
+        cell.formulaKind = 'normal';
+        cell.formula = ftext;
+      }
+    }
+    cells.set(rk(rowNum, colNum), cell);
+    inCell = false;
+  };
+
+  while (p < end) {
+    const lt = buf.indexOf(0x3c, p);
+    if (lt < 0 || lt >= end) break;
+    const c1 = buf[lt + 1]!;
+    if (c1 === 0x21 || c1 === 0x3f) return false; // comment, CDATA, processing instruction
+    if (c1 === 0x2f) {
+      // closing tag
+      const gt = buf.indexOf(0x3e, lt);
+      if (gt < 0 || gt > end) return false;
+      let ne = gt;
+      while (ne > lt + 2 && WS(buf[ne - 1]!)) ne--;
+      const len = ne - (lt + 2);
+      const n0 = buf[lt + 2]!;
+      if (len === 1 && n0 === 0x76 && textOf_ === 1) { if (firstV) vEnd = lt; textOf_ = 0; }
+      else if (len === 1 && n0 === 0x66 && textOf_ === 2) { if (firstF) fEnd = lt; textOf_ = 0; }
+      else if (textOf_ !== 0) return false;
+      else if (len === 1 && n0 === 0x63 && inCell) finishCell();
+      else if (len === 3 && n0 === 0x72 && buf[lt + 3] === 0x6f && buf[lt + 4] === 0x77 && inRow && !inCell) inRow = false;
+      else return false;
+      p = gt + 1;
+      continue;
+    }
+    if (textOf_ !== 0) return false; // an element inside <v> or <f>
+    // opening tag: name, then the end of the tag (quotes respected)
+    let ne = lt + 1;
+    for (; ne < end; ne++) { const b = buf[ne]!; if (b === 0x3e || b === 0x2f || WS(b)) break; }
+    let gt = ne;
+    for (let q = 0; gt < end; gt++) {
+      const b = buf[gt]!;
+      if (q) { if (b === q) q = 0; }
+      else if (b === 0x22 || b === 0x27) q = b;
+      else if (b === 0x3e) break;
+    }
+    if (gt >= end) return false;
+    const selfClose = buf[gt - 1] === 0x2f;
+    const ae = selfClose ? gt - 1 : gt; // end of the attribute text
+    const len = ne - (lt + 1);
+    if (len === 1 && c1 === 0x63) {
+      // <c>
+      if (!inRow || inCell) return false;
+      cT = undefined; cS = -1; cSRaw = undefined; cCm = false;
+      hasV = hasIs = hasF = false; isText = ''; fAttrSrc = '';
+      let hadR = false;
+      let i = ne;
+      while (i < ae) {
+        while (i < ae && WS(buf[i]!)) i++;
+        if (i >= ae) break;
+        const ns = i;
+        while (i < ae && buf[i] !== 0x3d && !WS(buf[i]!)) { if (buf[i] === 0x3a) return false; i++; }
+        const nl = i - ns;
+        while (i < ae && WS(buf[i]!)) i++;
+        if (buf[i] !== 0x3d) return false;
+        i++;
+        while (i < ae && WS(buf[i]!)) i++;
+        const q = buf[i]!;
+        if (q !== 0x22 && q !== 0x27) return false;
+        const vs = i + 1;
+        const ve = buf.indexOf(q, vs);
+        if (ve < 0 || ve >= ae) return false;
+        i = ve + 1;
+        const a0 = buf[ns]!;
+        if (nl === 1 && a0 === 0x72) {
+          // r="AB12"
+          if (ve > vs) {
+            let k = vs, col = 0, row = 0, nc = 0, nr = 0;
+            for (; k < ve; k++) {
+              let b = buf[k]!;
+              if (b >= 0x61 && b <= 0x7a) b -= 32;
+              if (b < 0x41 || b > 0x5a) break;
+              col = col * 26 + (b - 64);
+              nc++;
+            }
+            for (; k < ve; k++) {
+              const b = buf[k]!;
+              if (b < 0x30 || b > 0x39) break;
+              row = row * 10 + (b - 48);
+              nr++;
+            }
+            if (k !== ve || nc < 1 || nc > 3 || nr < 1 || nr > 7 || row < 1 || row > 1048576 || col > 16384) {
+              // unusual form ($, spaces, out of range): same handling and errors as the tree parser
+              const rc = parseCell(decodeEntities(buf.toString('utf8', vs, ve)));
+              col = rc.col; row = rc.row;
+            }
+            colNum = col;
+            if (row !== rowNum) rowNum = row;
+            hadR = true;
+          }
+        } else if (nl === 1 && a0 === 0x73) {
+          let v = 0, ok = ve > vs && ve - vs < 10;
+          for (let k = vs; ok && k < ve; k++) { const b = buf[k]!; if (b < 0x30 || b > 0x39) ok = false; else v = v * 10 + (b - 48); }
+          if (ok) { cS = v; cSRaw = undefined; } else { cS = -1; cSRaw = decodeEntities(buf.toString('utf8', vs, ve)); }
+        } else if (nl === 1 && a0 === 0x74) {
+          cT = ve - vs === 1 ? ONE_CHAR_T[buf[vs]!] ?? String.fromCharCode(buf[vs]!) : decodeEntities(buf.toString('utf8', vs, ve));
+        } else if (nl === 2 && a0 === 0x63 && buf[ns + 1] === 0x6d) cCm = true;
+      }
+      if (!hadR) colNum += 1;
+      inCell = true;
+      firstV = firstF = false;
+      if (selfClose) finishCell();
+    } else if (len === 1 && c1 === 0x76) {
+      if (!inCell) return false;
+      firstV = !hasV;
+      if (firstV) { hasV = true; vStart = vEnd = gt + 1; }
+      if (!selfClose) textOf_ = 1;
+    } else if (len === 1 && c1 === 0x66) {
+      if (!inCell) return false;
+      firstF = !hasF;
+      if (firstF) {
+        hasF = true;
+        fStart = fEnd = gt + 1;
+        fAttrSrc = ae > ne ? buf.toString('utf8', ne, ae) : '';
+      }
+      if (!selfClose) textOf_ = 2;
+    } else if (len === 2 && c1 === 0x69 && buf[lt + 2] === 0x73) {
+      if (!inCell) return false;
+      let stop = gt + 1;
+      if (!selfClose) {
+        const e = buf.indexOf('</is>', gt);
+        if (e < 0 || e >= end) return false;
+        stop = e + 5;
+      }
+      if (!hasIs) {
+        hasIs = true;
+        isText = textOf(child(parseXml(buf.toString('utf8', lt, stop)), 'is'));
+      }
+      p = stop;
+      continue;
+    } else if (len === 3 && c1 === 0x72 && buf[lt + 2] === 0x6f && buf[lt + 3] === 0x77) {
+      if (inRow || inCell) return false;
+      const ra = ae > ne ? parseAttrs(buf.toString('utf8', ne, ae)) : NO_ATTRS;
+      rowNum = ra.r !== undefined ? Number(ra.r) : rowNum + 1;
+      if (ra.ht !== undefined || ra.hidden !== undefined || ra.customFormat !== undefined) {
+        const info: RawRowInfo = {};
+        if (ra.ht !== undefined && Number.isFinite(Number(ra.ht))) info.ht = Number(ra.ht);
+        if (/^(1|true)$/i.test(ra.hidden ?? '')) info.hidden = true;
+        if (/^(1|true)$/i.test(ra.customFormat ?? '') && ra.s !== undefined) info.s = Number(ra.s);
+        if (info.ht !== undefined || info.hidden || info.s !== undefined) sheet.layout.rows.set(rowNum, info);
+      }
+      colNum = 0;
+      inRow = !selfClose;
+    } else return false;
+    p = gt + 1;
+  }
+  if (inRow || inCell || textOf_ !== 0) return false;
+  finishSheet(sheet, sharedMasters, pendingShared, sharedSi, arrays);
+  return true;
+}
+
+const NO_ATTRS: Record<string, string> = Object.freeze({}) as Record<string, string>;
+const ONE_CHAR_T: Record<number, string> = { 0x73: 's', 0x62: 'b', 0x65: 'e', 0x6e: 'n', 0x64: 'd' };
+
 
 const truthy = (v: string | undefined, dflt = false) => (v === undefined ? dflt : /^(1|true)$/i.test(v));
 

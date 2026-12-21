@@ -5,7 +5,7 @@
  */
 import { Fragment, cloneElement, isValidElement, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import type { AgentInfo, SelectionItem } from '@shared/agents';
-import { getState, pulseTarget, selectCell, setState, useStore, type ChatItem } from '../store';
+import { getState, pulseTarget, selectCell, setState, useReadOnly, useStore, type ChatItem } from '../store';
 import { addChips, quoteItem, splitRefs } from '../lib/selection';
 import { renderMarkdown } from './widgets';
 import './agent.css';
@@ -376,6 +376,8 @@ export function Chat() {
   const hint = useStore((s) => s.composerHint);
   const chips = useStore((s) => s.chips);
   const targets = useRefTargets();
+  // The agent works on the calculated workbook: not while it loads, nor when it is too large.
+  const ro = useReadOnly();
   const [text, setText] = useState('');
   const [quote, setQuote] = useState<{ x: number; y: number; text: string } | null>(null);
   const body = useRef<HTMLDivElement>(null);
@@ -393,7 +395,7 @@ export function Chat() {
   }, [focusComposer]);
   const send = () => {
     const t = text.trim();
-    if (!t) return;
+    if (!t || ro) return;
     setText('');
     const ctx = getState().chips;
     setState({ chips: [], composerHint: null });
@@ -456,7 +458,7 @@ export function Chat() {
                 <h4>{(ERROR_TITLES[c.code ?? 'unknown'] ?? 'Error').replace('{agent}', agent.agentName ?? 'Claude Code')}</h4>
                 <p>{c.text}</p>
                 <div>
-                  <button className="btn" onClick={() => void window.api.agentStart(hasComponents ? 'Continue where you left off.' : undefined)} disabled={running}>
+                  <button className="btn" onClick={() => void window.api.agentStart(hasComponents ? 'Continue where you left off.' : undefined)} disabled={running || !!ro} title={ro?.short}>
                     Retry
                   </button>
                 </div>
@@ -486,11 +488,16 @@ export function Chat() {
       )}
       <div className="composer">
         <Chips />
+        {ro && (
+          <div className="composer-readonly" data-testid="composer-readonly" title={ro.reason}>
+            {ro.kind === 'loading' ? 'The assistant is available once the workbook has loaded.' : 'The assistant is unavailable: this workbook is too large to recalculate in NextCell.'}
+          </div>
+        )}
         <textarea
           ref={box}
-          placeholder={hasWorkbook ? (hint ?? (chips.length ? `Ask about or change the selection…` : `Ask ${agent.agentName ?? 'Claude'} to change the dashboard…`)) : 'Open a workbook first'}
+          placeholder={hasWorkbook ? (ro ? ro.short : (hint ?? (chips.length ? `Ask about or change the selection…` : `Ask ${agent.agentName ?? 'Claude'} to change the dashboard…`))) : 'Open a workbook first'}
           value={text}
-          disabled={!hasWorkbook}
+          disabled={!hasWorkbook || !!ro}
           data-testid="composer"
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
@@ -511,12 +518,12 @@ export function Chat() {
           ) : (
             !hasComponents &&
             hasWorkbook && (
-              <button className="btn" onClick={() => void window.api.agentStart()} data-testid="agent-build">
+              <button className="btn" onClick={() => void window.api.agentStart()} disabled={!!ro} title={ro?.short} data-testid="agent-build">
                 Build dashboard
               </button>
             )
           )}
-          <button className="btn primary" onClick={send} disabled={!text.trim() || !hasWorkbook} data-testid="composer-send">
+          <button className="btn primary" onClick={send} disabled={!text.trim() || !hasWorkbook || !!ro} title={ro?.short} data-testid="composer-send">
             Send
           </button>
         </div>

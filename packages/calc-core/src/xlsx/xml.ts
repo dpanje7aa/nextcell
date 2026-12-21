@@ -35,7 +35,7 @@ const localName = (n: string) => {
   return c >= 0 ? n.slice(c + 1) : n;
 };
 
-function parseAttrs(src: string): Record<string, string> {
+export function parseAttrs(src: string): Record<string, string> {
   const attrs: Record<string, string> = {};
   const re = /([^\s=/]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
   let m: RegExpExecArray | null;

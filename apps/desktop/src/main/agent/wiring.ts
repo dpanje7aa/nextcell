@@ -67,6 +67,9 @@ export function setupAgents(o: AgentWiringOptions) {
 
   /** Highlight-to-agent: the selection goes in front of the message, wrapped as data. */
   async function send(agent: AgentSupervisor, text: string, context?: SelectionItem[]): Promise<void> {
+    // The agent needs the calculation engine: not while the workbook loads, nor when it is too large.
+    const ro = o.session().summary?.readOnly;
+    if (ro) throw new Error(ro.reason);
     const t = String(text ?? '');
     const items = Array.isArray(context) ? context.slice(0, 50) : [];
     if (!items.length) return agent.start(t);

@@ -9,7 +9,7 @@ import { WorkbookGrid } from './WorkbookGrid';
 import { addStyles, styleTable } from '../lib/workbookStyles';
 import { chartData } from '../lib/chartData';
 import { createLatestWins } from '../lib/latestWins';
-import { selectCell, setState, useStore } from '../store';
+import { selectCell, setState, useReadOnly, useStore } from '../store';
 import { EChart, cssVar, palette } from './EChart';
 import { SheetGrid, type TableWorkbookStyle } from './SheetGrid';
 
@@ -179,6 +179,7 @@ function useTableStyle(binding: { sheet: string; range: string } | null, enabled
 export function TableWidget({ c }: { c: Of<'table'> }) {
   const d = useRange(c.binding);
   const wbStyle = useTableStyle(d.binding, c.options.style !== 'app');
+  const ro = useReadOnly();
   if (d.error) return <div className="card-error">{d.error}</div>;
   if (!d.cells || !d.binding) return null;
   return (
@@ -190,7 +191,7 @@ export function TableWidget({ c }: { c: Of<'table'> }) {
       cells={d.cells}
       mode="table"
       headerRow={c.options.headerRow}
-      editableColumns={c.options.editableColumns}
+      editableColumns={ro ? undefined : c.options.editableColumns}
       totalsRow={c.options.totalsRow}
     />
   );
@@ -398,9 +399,11 @@ function InputRow({ sheet, cell, label, slider }: { sheet: string; cell: CellDat
   }, [cell.value, drag]);
   const flashing = useFlash([addrKey(sheet, cell.ref)]);
   const inputRef = useRef<HTMLInputElement>(null);
+  const ro = useReadOnly();
   const isPct = cell.formatted.endsWith('%');
   const commit = async (text: string) => {
     setDraft(null);
+    if (ro) return;
     const trimmed = text.trim();
     if (trimmed === cell.formatted || trimmed === '') return;
     let input = trimmed.replace(/[$€£,]/g, '');
@@ -418,7 +421,8 @@ function InputRow({ sheet, cell, label, slider }: { sheet: string; cell: CellDat
         data-testid={`input-${sheet}!${cell.ref}`}
         className={flashing ? 'flash' : ''}
         value={draft ?? cell.formatted}
-        disabled={Boolean(cell.formula)}
+        disabled={Boolean(cell.formula) || !!ro}
+        title={ro?.short}
         onFocus={() => {
           selectCell({ sheet, ref: cell.ref }, { formula: cell.formula ?? null });
           setDraft(cell.formatted);
@@ -441,6 +445,8 @@ function InputRow({ sheet, cell, label, slider }: { sheet: string; cell: CellDat
           max={slider.max}
           step={slider.step ?? (slider.max - slider.min) / 100}
           value={drag ?? cell.value}
+          disabled={!!ro}
+          title={ro?.short}
           data-testid={`slider-${sheet}!${cell.ref}`}
           onChange={(e) => {
             const v = e.target.value;
@@ -538,13 +544,33 @@ export function SectionWidget({ c }: { c: Of<'section'> }) {
 export function ParityBadgeWidget() {
   const wb = useStore((s) => s.workbook);
   const [report, setReport] = useState<ParityReport | null>(null);
+  const ro = wb?.readOnly?.kind;
   useEffect(() => {
     let alive = true;
+    if (ro) {
+      setReport(null);
+      return;
+    }
     void window.api.parityReport().then((r) => alive && setReport(r), () => alive && setReport(null));
     return () => {
       alive = false;
     };
-  }, [wb?.id, wb?.contentHash]);
+  }, [wb?.id, wb?.contentHash, ro]);
+  if (wb && ro)
+    return (
+      <div className="parity" data-testid="parity-badge">
+        <div className="parity-head">
+          <span className="status-pill" data-testid="parity-pill">
+            {ro === 'loading' ? 'verifying…' : 'not checked'}
+          </span>
+        </div>
+        <div className="parity-list">
+          <span data-testid="parity-summary">
+            {ro === 'loading' ? "Checking every formula against the values saved in the file once the workbook has loaded." : 'This workbook is too large to recalculate in NextCell, so its formulas are not checked.'}
+          </span>
+        </div>
+      </div>
+    );
   if (!report || !wb) return null;
   if (report.basis === 'new')
     return (

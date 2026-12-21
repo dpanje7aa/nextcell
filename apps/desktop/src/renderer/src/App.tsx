@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { addrKey } from '@shared/a1';
-import { applyAgentEvent, getState, setState, useStore } from './store';
+import { applyAgentEvent, getState, setState, useReadOnly, useStore } from './store';
 import { Dashboard } from './components/Dashboard';
 import { FormulaBar } from './components/FormulaBar';
 import { SidePanel } from './components/SidePanel';
@@ -61,6 +61,7 @@ function DropZone() {
   const [over, setOver] = useState(false);
   const loading = useStore((s) => s.loading);
   const error = useStore((s) => s.openError);
+  const status = useStore((s) => s.loadStatus);
   return (
     <div className="drop">
       <div
@@ -87,6 +88,11 @@ function DropZone() {
           {loading ? 'Opening…' : 'Choose workbook…'}
         </button>{' '}
         <NewWorkbookButton />
+        {status && (
+          <p className="drop-progress" data-testid="drop-progress">
+            <span className="spinner" /> Opening {status.fileName} · {status.label} (step {status.step} of {status.steps})
+          </p>
+        )}
         {error && (
           <p className="open-error" data-testid="open-error">
             {error}
@@ -114,26 +120,58 @@ function ErrorBanner() {
   );
 }
 
-async function openDialog() {
+/** Opens in flight: a later open cancels an earlier one, whose call then settles first. */
+let opening = 0;
+async function runOpen(fn: () => Promise<unknown>) {
+  opening++;
   setState({ loading: true, openError: null });
   try {
-    await window.api.openDialog();
+    await fn();
   } catch (e) {
     setState({ openError: cleanIpcError(e) });
   } finally {
-    setState({ loading: false });
+    opening--;
+    setState({ loading: opening > 0 });
   }
 }
+const openDialog = () => runOpen(() => window.api.openDialog());
+const openPath = (path: string) => runOpen(() => window.api.openPath(path));
 
-async function openPath(path: string) {
-  setState({ loading: true, openError: null });
-  try {
-    await window.api.openPath(path);
-  } catch (e) {
-    setState({ openError: cleanIpcError(e) });
-  } finally {
-    setState({ loading: false });
-  }
+/**
+ * Opening progress. While the file's saved values are shown read-only: the step in plain words.
+ * When it is too large to recalculate: why it stays read-only. While another file opens over the
+ * one on screen: which file and how far.
+ */
+function LoadBanner() {
+  const wb = useStore((s) => s.workbook);
+  const st = useStore((s) => s.loadStatus);
+  const ro = wb?.readOnly;
+  if (ro?.kind === 'too-large')
+    return (
+      <div className="load-banner too-large" role="status" data-testid="load-banner" data-state="too-large">
+        <b>Read-only</b>
+        <span data-testid="load-banner-text">{ro.reason}</span>
+      </div>
+    );
+  const step = st ? `${st.label} (step ${st.step} of ${st.steps})` : null;
+  if (ro?.kind === 'loading' && (!st || st.path === wb?.path))
+    return (
+      <div className="load-banner" role="status" data-testid="load-banner" data-state="loading" title={ro.reason}>
+        <span className="spinner" />
+        <b>Showing saved values</b>
+        <span data-testid="load-banner-text">· {step ?? 'loading'}</span>
+        <span className="load-banner-note">Read-only until loaded</span>
+      </div>
+    );
+  if (st)
+    return (
+      <div className="load-banner" role="status" data-testid="load-banner" data-state="opening">
+        <span className="spinner" />
+        <b>Opening {st.fileName}</b>
+        <span data-testid="load-banner-text">· {step}</span>
+      </div>
+    );
+  return null;
 }
 
 /** Allow stays inert this long after a request appears, so a click or key aimed at something else cannot approve it. */
@@ -268,6 +306,7 @@ function TestDataBanner() {
 /** The file at this path changed since the saved dashboard and conversation were made. */
 function StaleBanner() {
   const stale = useStore((s) => s.workbook?.stale);
+  const ro = useReadOnly();
   const [busy, setBusy] = useState(false);
   if (!stale) return null;
   const choose = async (choice: 'keep' | 'rebuild') => {
@@ -288,7 +327,7 @@ function StaleBanner() {
         </span>
       </div>
       <div className="stale-actions">
-        <button className="btn primary" disabled={busy} onClick={() => void choose('rebuild')} data-testid="stale-rebuild">
+        <button className="btn primary" disabled={busy || !!ro} title={ro?.short} onClick={() => void choose('rebuild')} data-testid="stale-rebuild">
           Rebuild with Claude
         </button>
         <button className="btn" disabled={busy} onClick={() => void choose('keep')} data-testid="stale-keep">
@@ -327,12 +366,14 @@ export function App() {
       // The same workbook re-announced (e.g. the stale banner answered) keeps the view and chat.
       window.api.on('workbook', (w) =>
         setState((s) =>
-          // (A save changes the content hash of the same in-memory workbook: also keep the view.)
-          w && s.workbook && w.id === s.workbook.id
+          // (A save changes the content hash of the same in-memory workbook: also keep the view.
+          // The loaded workbook taking the place of its read-only preview keeps it too.)
+          w && s.workbook && (w.id === s.workbook.id || (s.workbook.readOnly?.kind === 'loading' && w.path === s.workbook.path && w.contentHash === s.workbook.contentHash))
             ? { workbook: w }
             : { workbook: w, view: { kind: 'dashboard' }, selection: null, chat: [], openError: w ? null : s.openError },
         ),
       ),
+      window.api.on('load-progress', (loadStatus) => setState({ loadStatus })),
       window.api.on('spec', (spec) => setState({ spec })),
       window.api.on('history', (history) => setState({ history })),
       window.api.on('agent-status', (agent) => setState({ agent })),
@@ -349,7 +390,7 @@ export function App() {
       ),
     ];
     void window.api.getState().then(async (st) => {
-      setState({ workbook: st.workbook, spec: st.spec, history: st.history, agent: st.agent, revision: st.revision, confirms: st.confirms });
+      setState({ workbook: st.workbook, spec: st.spec, history: st.history, agent: st.agent, revision: st.revision, confirms: st.confirms, loadStatus: st.loadStatus });
       if (st.workbook) for (const e of await window.api.agentHistory()) applyAgentEvent(e, false);
     });
     return () => offs.forEach((o) => o());
@@ -464,6 +505,7 @@ export function App() {
       <div className="main" style={workbook ? undefined : { gridTemplateColumns: '1fr' }}>
         <main className="canvas" data-testid="canvas">
           {workbook && <ErrorBanner />}
+          {workbook && <LoadBanner />}
           {workbook && <StaleBanner />}
           {workbook && <DraftBar />}
           {!workbook ? <DropZone /> : view.kind === 'dashboard' ? <Dashboard /> : <SheetTab key={view.sheet} sheet={view.sheet} />}
@@ -481,7 +523,11 @@ export function App() {
               {workbook.sheets.length} {workbook.sheets.length === 1 ? 'sheet' : 'sheets'} · <b>{workbook.sheets.reduce((n, s) => n + s.formulaCount, 0)}</b> formulas
             </span>
             <button className="status-link" onClick={() => setState({ rightTab: 'checks' })} title="Formulas that recompute to the values saved in the file, checked when the file was opened" data-testid="status-parity">
-              {workbook.parityBasis === 'new' ? (
+              {workbook.readOnly?.kind === 'loading' ? (
+                <span data-testid="status-parity-verifying">Parity verifying…</span>
+              ) : workbook.readOnly?.kind === 'too-large' ? (
+                'Parity not checked: too large to recalculate'
+              ) : workbook.parityBasis === 'new' ? (
                 'New workbook: nothing to check against'
               ) : (
                 <>

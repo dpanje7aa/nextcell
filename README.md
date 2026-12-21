@@ -146,12 +146,18 @@ with 1 skipped (a live agent run, which spends real money and only runs with `LI
 - **Macros.** VBA is listed and classified but not converted. Cells that call a VBA
   function show as unsupported.
 - **Data add-ins.** Bloomberg, FactSet and similar functions are not connected.
+- **Large models.** A workbook shows the values Excel saved within a second or two, read-only,
+  while the engine loads and verifies it. On synthetic model-shaped workbooks, 464,000 formulas
+  became editable in about 3.4 s; 2.9 million formulas (48 MB) took about 22 s and 2.1 GB in
+  the engine alone. Electron caps the engine at 4 GB, so beyond roughly 5 million formulas the
+  workbook stays read-only. Every edit recalculates the whole workbook (1.2 s at 2.9 million
+  formulas).
 - **Large lookups.** Each exact `VLOOKUP` over 50,000 rows costs about 50 ms in the engine,
   so sheets with hundreds of them open slowly.
 - **Dashboards stay on this Mac.** They are stored in the app's data folder, linked to the
   workbook's path, not inside the `.xlsx`.
 - **Unverified.** How saved files look in Excel, and ACP against a real third-party agent.
-- **Files.** `.xlsx` and `.xlsm` only.
+- **Files.** `.xlsx` and `.xlsm` only; `.xlsb` and `.xls` are refused with a note to re-save.
 
 ## Project layout
 

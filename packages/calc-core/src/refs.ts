@@ -74,8 +74,14 @@ export function formatArea(a: Area): string {
 
 export const cellKey = (sheet: number, row: number, col: number): string => `${sheet}:${row}:${col}`;
 export function parseKey(key: string): [number, number, number] {
-  const [s, r, c] = key.split(':');
-  return [Number(s), Number(r), Number(c)];
+  // Called for every formula cell on every pass: digits are read in place (no split, no substrings).
+  let s = 0, r = 0, c = 0, i = 0;
+  const n = key.length;
+  let ch: number;
+  for (; i < n && (ch = key.charCodeAt(i)) !== 58; i++) s = s * 10 + (ch - 48);
+  for (i++; i < n && (ch = key.charCodeAt(i)) !== 58; i++) r = r * 10 + (ch - 48);
+  for (i++; i < n; i++) c = c * 10 + (key.charCodeAt(i) - 48);
+  return [s, r, c];
 }
 
 /** Quote a sheet name for use in a formula when needed. */

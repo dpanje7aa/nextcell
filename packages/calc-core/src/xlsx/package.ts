@@ -2,6 +2,7 @@
  * Package-level facts about an xlsx/xlsm zip, independent of the engine: what features it holds
  * (to tell the user exactly what a save would drop) and structural checks of a written file.
  */
+import { Buffer } from 'node:buffer';
 import { strFromU8 } from 'fflate';
 
 export interface FeatureCount {
@@ -116,8 +117,23 @@ export function packageFeatures(files: Record<string, Uint8Array>): Map<string, 
     }
   }
   for (const s of sheets) {
-    const x = dec(files[s.part]);
-    if (!x) continue;
+    const part = files[s.part];
+    if (!part?.length) continue;
+    // The cells themselves hold none of these elements: only the parts around <sheetData>
+    // are decoded and searched (a large sheet is never turned into one string).
+    const buf = Buffer.from(part.buffer, part.byteOffset, part.byteLength);
+    const open = buf.indexOf('<sheetData');
+    const close = open < 0 ? -1 : buf.lastIndexOf('</sheetData>');
+    let x: string;
+    let outlineInCells = 0;
+    if (close > open) {
+      x = buf.toString('utf8', 0, open) + buf.toString('utf8', close);
+      for (let i = buf.indexOf('outlineLevel="', open); i >= 0 && i < close; i = buf.indexOf('outlineLevel="', i + 14)) {
+        const d = buf[i + 14]!;
+        if (d >= 0x31 && d <= 0x39) outlineInCells++;
+      }
+    } else x = dec(part);
+    add('outline', outlineInCells, s.name);
     add('conditional-formats', countOf(x, /<(x14:)?conditionalFormatting\b/g), s.name);
     add('data-validation', countOf(x, /<(x14:)?dataValidation\b/g), s.name);
     add('hyperlinks', countOf(x, /<hyperlink\b/g), s.name);

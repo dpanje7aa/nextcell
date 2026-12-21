@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CellAddress, CellData, CellValue, FormattingIssue, ParityReport, ParityStatus, VbaModule } from '@shared/ipc';
-import { selectCell, setState, useStore } from '../store';
+import { selectCell, setState, useReadOnly, useStore } from '../store';
 import { Chat, toolLabel } from './ChatPanel';
 
 function Activity() {
@@ -74,6 +74,7 @@ function TraceList({ title, items, testId }: { title: string; items: { a: CellAd
 function Trace() {
   const selection = useStore((s) => s.selection);
   const revision = useStore((s) => s.revision);
+  const ro = useReadOnly();
   const [data, setData] = useState<{ cell: CellData; pre: { a: CellAddress; c: CellData }[]; dep: { a: CellAddress; c: CellData }[] } | null>(null);
   useEffect(() => {
     let alive = true;
@@ -95,6 +96,17 @@ function Trace() {
     };
   }, [selection?.sheet, selection?.ref, revision]);
   if (!selection) return <div className="side-body"><div className="empty-side">Select a cell or click a KPI to trace where its number comes from.</div></div>;
+  if (ro)
+    return (
+      <div className="side-body" data-testid="trace">
+        <div className="trace-cell">
+          {selection.sheet}!{selection.ref}
+        </div>
+        <div className="empty-side" data-testid="trace-readonly">
+          {ro.kind === 'loading' ? 'Precedents and dependents are available once the workbook has loaded.' : 'Precedents and dependents are unavailable: this workbook is too large to recalculate in NextCell.'}
+        </div>
+      </div>
+    );
   return (
     <div className="side-body" data-testid="trace">
       <div className="trace-cell">
@@ -138,6 +150,7 @@ const CLASS_HELP: Record<string, string> = {
 function Checks() {
   const workbookId = useStore((s) => s.workbook?.id);
   const contentHash = useStore((s) => s.workbook?.contentHash);
+  const ro = useStore((s) => s.workbook?.readOnly?.kind);
   const edited = useStore((s) => s.workbook?.editedCells ?? 0);
   const [parity, setParity] = useState<ParityReport | null>(null);
   const [vba, setVba] = useState<VbaModule[] | null>(null);
@@ -152,18 +165,20 @@ function Checks() {
   // The report describes the file as opened; it is computed once per file and not re-run after edits.
   useEffect(() => {
     let alive = true;
-    void window.api.parityReport().then((p) => alive && setParity(p), () => alive && setParity(null));
+    if (ro) setParity(null);
+    else void window.api.parityReport().then((p) => alive && setParity(p), () => alive && setParity(null));
     return () => {
       alive = false;
     };
-  }, [workbookId, contentHash]);
+  }, [workbookId, contentHash, ro]);
   useEffect(() => {
     let alive = true;
-    void window.api.vbaInventory().then((v) => alive && setVba(v), () => alive && setVba(null));
+    if (ro) setVba(null);
+    else void window.api.vbaInventory().then((v) => alive && setVba(v), () => alive && setVba(null));
     return () => {
       alive = false;
     };
-  }, [workbookId]);
+  }, [workbookId, ro]);
   const total = parity?.totalFormulaCells ?? 0;
   const pct = parity && total ? (parity.counts.match / total) * 100 : 100;
   const near = parity ? (parity.nearMatchCount ?? parity.issues.filter((i) => i.nearMatch).length) : 0;
@@ -175,6 +190,16 @@ function Checks() {
   const SHOWN = 150;
   return (
     <div className="side-body checks" data-testid="checks">
+      {ro && (
+        <section data-testid="checks-parity-pending">
+          <span className="trace-h" style={{ margin: 0 }}>Formula parity</span>
+          <p className="checks-sub">
+            {ro === 'loading'
+              ? "Verifying… Every formula is recalculated and checked against the values saved in the file once the workbook has loaded."
+              : 'Not checked: this workbook is too large to recalculate in NextCell. The values shown are the ones Excel saved.'}
+          </p>
+        </section>
+      )}
       {parity?.basis === 'new' && (
         <section data-testid="checks-parity-new">
           <span className="trace-h" style={{ margin: 0 }}>Formula parity</span>
@@ -315,6 +340,7 @@ function Checks() {
       <section data-testid="checks-vba">
         <div className="checks-head" style={{ marginTop: 6 }}>
           <span className="trace-h" style={{ margin: 0 }}>VBA macros</span>
+          {ro && <span className="checks-sub">{ro === 'loading' ? 'listed once the workbook has loaded' : 'not listed for a workbook this large'}</span>}
           {vba && vba.length > 0 && (
             <span className="checks-sub">
               {vba.length} module{vba.length === 1 ? '' : 's'} · {procs} procedure{procs === 1 ? '' : 's'} · never executed

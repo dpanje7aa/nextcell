@@ -174,3 +174,21 @@ Runtime notes (no type change):
   row-major `CellValue[][]` for multi-cell range arguments (typed as `CellValue` in the contract).
 - `parityReport()` always verifies the workbook as loaded from disk; after `setCell` edits it
   re-verifies on a fresh copy of the file (with the registered UDFs).
+
+Large workbooks (optional additions; existing callers are unaffected):
+- `CalcCore.loadWorkbook(path, opts?)` takes `LoadOptions.onProgress`, called before each of
+  four steps (`unzip`, `read`, `engine`, `calculate`); the load yields to the event loop after
+  each call so the report can be delivered from a busy process.
+- `CalcCore.previewWorkbook?(path)` returns a read-only `Workbook` (`preview: true`) served from
+  the values and formatting saved in the file, without the calculation engine. Reads and style
+  methods work; everything else throws. Formula-based conditional formats are not evaluated.
+- `CalcCore.estimateLoad?(path)` returns `LoadEstimate`: sizes from the zip directory and a rough
+  heap estimate (about 11 MB of heap per MB of sheet XML for the full workbook, 3.5 MB for the
+  preview, measured on synthetic models with `scripts/profile-load.ts`).
+
+Runtime notes (no type change):
+- Sheets are read by a byte scanner (`readSheetBytes` in `xlsx/reader.ts`) instead of the XML
+  tree parser; anything outside the plain form Excel writes falls back to the tree parser.
+  `test/reader-fast.test.ts` holds the two to identical output on every fixture.
+- `FormulaInfo` records kept by the dependency graph are read-only and no longer carry `ast`;
+  their `functions` sets are shared between formulas.

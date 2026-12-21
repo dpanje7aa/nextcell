@@ -66,7 +66,8 @@ interface SheetRanges {
 export class DepGraph {
   private infos = new Map<string, FormulaInfo>();
   /** single-cell references: cell key -> formula cells reading it */
-  private cellRefs = new Map<string, Set<string>>();
+  /** One dependent is stored as the key itself; a Set only once there are several. */
+  private cellRefs = new Map<string, Set<string> | string>();
   /** multi-cell references, per sheet */
   private rangeRefs = new Map<number, SheetRanges>();
   /** Formula cells whose precedents cannot be determined statically. */
@@ -104,9 +105,10 @@ export class DepGraph {
   private addEdge(a: PrecedentArea, dep: string) {
     if (a.r1 === a.r2 && a.c1 === a.c2) {
       const k = cellKey(a.sheet, a.r1, a.c1);
-      let set = this.cellRefs.get(k);
-      if (!set) this.cellRefs.set(k, (set = new Set()));
-      set.add(dep);
+      const cur = this.cellRefs.get(k);
+      if (cur === undefined) this.cellRefs.set(k, dep);
+      else if (typeof cur === 'string') { if (cur !== dep) this.cellRefs.set(k, new Set([cur, dep])); }
+      else cur.add(dep);
       return;
     }
     let sr = this.rangeRefs.get(a.sheet);
@@ -124,7 +126,8 @@ export class DepGraph {
       if (a.r1 === a.r2 && a.c1 === a.c2) {
         const k = cellKey(a.sheet, a.r1, a.c1);
         const set = this.cellRefs.get(k);
-        if (set) { set.delete(dep); if (!set.size) this.cellRefs.delete(k); }
+        if (typeof set === 'string') { if (set === dep) this.cellRefs.delete(k); }
+        else if (set) { set.delete(dep); if (!set.size) this.cellRefs.delete(k); }
         continue;
       }
       const sr = this.rangeRefs.get(a.sheet);
@@ -146,7 +149,8 @@ export class DepGraph {
   /** Visit formula cells that read (sheet,row,col) directly. With an epoch, range nodes already reported in that walk are skipped. */
   private forEachStaticDependent(sheet: number, row: number, col: number, visit: (dep: string) => void, epoch = 0) {
     const set = this.cellRefs.get(cellKey(sheet, row, col));
-    if (set) for (const d of set) visit(d);
+    if (typeof set === 'string') visit(set);
+    else if (set) for (const d of set) visit(d);
     this.rectIndex(sheet)?.query(row, col, visit, epoch);
   }
 

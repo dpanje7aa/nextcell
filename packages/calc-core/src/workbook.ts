@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { unzipSync } from 'fflate';
 import type {
+  LoadOptions as CoreLoadOptions, LoadProgress,
   CellAddress, CellData, CellState, CellValue, DefinedName, FormattingIssue, OpsResult, ParityIssue, ParityReport, ParityStatus,
   CellStyle, RangeStyles, SaveLoss, SavePreview, SaveVerification, SetCellResult, SheetInfo, SheetLayout, StylePatch, UdfImplementation, UnsupportedSheet,
   VbaModule, Workbook, WorkbookOp, WorkbookProvenance, WorkbookSnapshot, WorkbookStyles,
 } from './contract.js';
 import { canonicalFormula, formulaMentionsSheet, renameSheetInFormula } from './edit/formulaText.js';
 import { mergePatch, normalisePatch, normaliseSide, toEnginePatch } from './edit/stylePatch.js';
-import { readXlsxBytes } from './xlsx/reader.js';
+import { readXlsxBytes, readXlsxFiles } from './xlsx/reader.js';
 import { colWidthToPx, ptToPx } from './xlsx/styles.js';
 import { FEATURES, packageFeatures, packageProblems, type FeatureCount } from './xlsx/package.js';
 import { patchSavedPackage, type SavePatch } from './xlsx/savepatch.js';
@@ -213,9 +214,10 @@ export class WorkbookImpl implements Workbook {
       if (si < 0) continue;
       this.rawOf[si] = rs;
       const pop = this.populatedSet(si);
-      for (const c of rs.cells.values()) {
+      for (const [rc, c] of rs.cells) {
         const key = cellKey(si, c.row, c.col);
-        if (c.cached !== undefined || c.formula) pop.add(`${c.row}:${c.col}`);
+        // rc is the reader's own "row:col" key: the same string, not a second copy.
+        if (c.cached !== undefined || c.formula) pop.add(rc);
         if (c.inArrayOf && c.formulaKind !== 'dataTable') {
           // An array formula's other cells depend on the top-left (master) cell, which
           // computes the whole array: record that edge so dependents/parity/export see it.
@@ -248,14 +250,51 @@ export class WorkbookImpl implements Workbook {
     this.recalcInternal();
   }
 
-  static load(path: string, factory: EngineFactory, opts: { isNew?: boolean } = {}): WorkbookImpl {
-    const bytes = new Uint8Array(readFileSync(path));
-    const raw = readXlsxBytes(bytes, path);
+  /** load() in steps, reporting each one and yielding to the event loop so the report can be delivered. */
+  static async loadAsync(path: string, factory: EngineFactory, opts: CoreLoadOptions): Promise<WorkbookImpl> {
+    const steps = 4;
+    const step = async (phase: LoadProgress['phase'], n: number) => {
+      opts.onProgress?.({ phase, step: n, steps });
+      await new Promise<void>((r) => setImmediate(r));
+    };
+    await step('unzip', 1);
+    let files: Record<string, Uint8Array> | null;
+    try {
+      files = unzipSync(new Uint8Array(readFileSync(path)));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code) throw e;
+      throw new Error(`${path} is not a valid xlsx/xlsm (zip) file: ${(e as Error).message}`);
+    }
+    await step('read', 2);
+    const raw = readXlsxFiles(files, path);
     let features: Map<string, FeatureCount> = new Map();
     try {
-      features = packageFeatures(unzipSync(bytes));
+      features = packageFeatures(files);
     } catch {
-      /* the reader already accepted the zip; features stay unknown */
+      /* the reader already accepted the package; features stay unknown */
+    }
+    files = null; // the decompressed parts are not needed past this point
+    await step('engine', 3);
+    const engine = factory.fromXlsx(path);
+    await step('calculate', 4);
+    return new WorkbookImpl(path, raw, engine, factory, { features });
+  }
+
+  static load(path: string, factory: EngineFactory, opts: { isNew?: boolean } = {}): WorkbookImpl {
+    let files: Record<string, Uint8Array>;
+    try {
+      files = unzipSync(new Uint8Array(readFileSync(path)));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code) throw e;
+      throw new Error(`${path} is not a valid xlsx/xlsm (zip) file: ${(e as Error).message}`);
+    }
+    // Unzipped once: the reader and the feature scan share the parts.
+    const raw = readXlsxFiles(files, path);
+    let features: Map<string, FeatureCount> = new Map();
+    try {
+      features = packageFeatures(files);
+    } catch {
+      /* the reader already accepted the package; features stay unknown */
     }
     const engine = factory.fromXlsx(path);
     return new WorkbookImpl(path, raw, engine, factory, { ...opts, features });
@@ -429,22 +468,58 @@ export class WorkbookImpl implements Workbook {
   // ---------------------------------------------------------------- Workbook API
   getSheets(): SheetInfo[] {
     this.check();
-    const counts = new Map<number, number>();
-    for (const k of this.formulas.keys()) {
-      const s = parseKey(k)[0];
-      counts.set(s, (counts.get(s) ?? 0) + 1);
-    }
-    const dims = new Map<number, { minRow: number; maxRow: number; minCol: number; maxCol: number }>();
     const loaded = this.sheetNamesList.length;
-    for (const [s, r, c] of this.engine.allCells()) {
+    const counts = new Array<number>(loaded).fill(0);
+    for (const k of this.formulas.keys()) {
+      // sheet index = the digits before the first ":" of the key
+      let sh = 0;
+      for (let i = 0, ch: number; (ch = k.charCodeAt(i)) !== 58; i++) sh = sh * 10 + (ch - 48);
+      if (sh < loaded) counts[sh]!++;
+    }
+    // Used range = bounding box of the cells that hold a value or a formula. The box of
+    // every cell the engine stores is found without asking the engine about any cell; it is
+    // the answer whenever each of its four edges carries a real cell. Only a sheet whose
+    // edge consists of formatted-but-empty cells is examined cell by cell.
+    type Box = { minRow: number; maxRow: number; minCol: number; maxCol: number };
+    const all = this.engine.allCells();
+    const box: (Box | undefined)[] = new Array(loaded);
+    for (const [s, r, c] of all) {
       // Helper sheets (UDF, iteration, conditional-format scratch) come after the workbook's own.
       if (s >= loaded) continue;
-      if (this.engine.getValue(s, r, c).type === 'empty' && !this.engine.getFormula(s, r, c)) continue;
-      const d = dims.get(s);
-      if (!d) dims.set(s, { minRow: r, maxRow: r, minCol: c, maxCol: c });
+      const d = box[s];
+      if (!d) box[s] = { minRow: r, maxRow: r, minCol: c, maxCol: c };
       else {
-        d.minRow = Math.min(d.minRow, r); d.maxRow = Math.max(d.maxRow, r);
-        d.minCol = Math.min(d.minCol, c); d.maxCol = Math.max(d.maxCol, c);
+        if (r < d.minRow) d.minRow = r;
+        if (r > d.maxRow) d.maxRow = r;
+        if (c < d.minCol) d.minCol = c;
+        if (c > d.maxCol) d.maxCol = c;
+      }
+    }
+    const real = (s: number, r: number, c: number) => this.engine.getValue(s, r, c).type !== 'empty' || !!this.engine.getFormula(s, r, c);
+    // bit 1 top edge, 2 bottom, 4 left, 8 right
+    const edges = new Uint8Array(loaded);
+    for (const [s, r, c] of all) {
+      if (s >= loaded || edges[s] === 15) continue;
+      const d = box[s]!;
+      const on = (r === d.minRow ? 1 : 0) | (r === d.maxRow ? 2 : 0) | (c === d.minCol ? 4 : 0) | (c === d.maxCol ? 8 : 0);
+      if ((on & ~edges[s]!) !== 0 && real(s, r, c)) edges[s]! |= on;
+    }
+    const dims = new Map<number, Box>();
+    const slow = new Set<number>();
+    for (let s = 0; s < loaded; s++) {
+      if (!box[s]) continue;
+      if (edges[s] === 15) dims.set(s, box[s]!);
+      else slow.add(s);
+    }
+    if (slow.size) {
+      for (const [s, r, c] of all) {
+        if (!slow.has(s) || !real(s, r, c)) continue;
+        const d = dims.get(s);
+        if (!d) dims.set(s, { minRow: r, maxRow: r, minCol: c, maxCol: c });
+        else {
+          d.minRow = Math.min(d.minRow, r); d.maxRow = Math.max(d.maxRow, r);
+          d.minCol = Math.min(d.minCol, c); d.maxCol = Math.max(d.maxCol, c);
+        }
       }
     }
     return this.sheetNamesList.map((name, index) => {
@@ -455,7 +530,7 @@ export class WorkbookImpl implements Workbook {
         usedRange: d ? formatArea({ r1: d.minRow, c1: d.minCol, r2: d.maxRow, c2: d.maxCol }) : null,
         rowCount: d ? d.maxRow : 0,
         columnCount: d ? d.maxCol : 0,
-        formulaCount: counts.get(index) ?? 0,
+        formulaCount: counts[index] ?? 0,
       };
     });
   }
@@ -794,7 +869,20 @@ export class WorkbookImpl implements Workbook {
     const unsupported = this.unsupportedFunctionSet();
     const volatile = this.volatileClosure();
     const { order, cyclic } = this.graph.topoOrder();
-    const topoIndex = new Map(order.map((k, i) => [k, i]));
+    // Position of each cell in the order: only needed when something does not match, so it is built on demand.
+    let topoMap: Map<string, number> | null = null;
+    const topoIndex = {
+      get: (k: string): number | undefined => {
+        if (!topoMap) {
+          topoMap = new Map();
+          for (let i = 0; i < order.length; i++) topoMap.set(order[i]!, i);
+        }
+        return topoMap.get(k);
+      },
+    };
+    // Unsupported functions per (shared) function set, instead of per cell.
+    const unsupOf = new Map<Set<string>, string[]>();
+    const NONE: string[] = [];
     const status = new Map<string, ParityStatus>();
     const issues = new Map<string, ParityIssue>();
     const counts: Record<ParityStatus, number> = { match: 0, mismatch: 0, 'no-cache': 0, volatile: 0, 'unsupported-fn': 0, 'external-link': 0 };
@@ -803,9 +891,10 @@ export class WorkbookImpl implements Workbook {
     let arrayCells = 0;
 
     for (const key of order) {
-      const raw = this.rawCellFor(key);
       const [s, r, c] = parseKey(key);
-      const computed = this.engine.getValue(s, r, c);
+      const raw = this.rawOf[s]?.cells.get(r + ':' + c);
+      // The snapshot taken after the last recalculation already holds this cell's value.
+      const computed = this.lastValues.get(key) ?? this.engine.getValue(s, r, c);
       const master = this.arrayMasterOf.get(key);
       if (master !== undefined) arrayCells++;
       if (master !== undefined && master !== key) {
@@ -844,11 +933,14 @@ export class WorkbookImpl implements Workbook {
       }
       const f = this.formulas.get(key)!;
       const info = this.graph.info(key)!;
-      const base = { ...this.addr(key), formula: displayFormula(f), cached: raw?.cached?.value ?? null, computed: engineToCellValue(computed) };
       let st: ParityStatus;
       let detail: string | undefined;
       let near = false;
-      const unsup = [...info.functions].filter((fn) => unsupported.has(fn));
+      let unsup = unsupOf.get(info.functions);
+      if (!unsup) {
+        unsup = info.functions.size ? [...info.functions].filter((fn) => unsupported.has(fn)) : NONE;
+        unsupOf.set(info.functions, unsup);
+      }
       const notLoadedRef = (info.missingSheets ?? []).find((n) => this.notLoadedKinds.has(n.toLowerCase()));
       if (info.external) {
         st = 'external-link';
@@ -889,10 +981,12 @@ export class WorkbookImpl implements Workbook {
           detail = spill;
         }
       }
-      status.set(key, st);
       counts[st]++;
+      if (st === 'match') continue; // matching cells are only counted: no status entry, no issue object
+      status.set(key, st);
       if (near) nearMatchCount++;
-      if (st !== 'match') issues.set(key, { ...base, status: st, ...(detail ? { detail } : {}), ...(near ? { nearMatch: true } : {}) });
+      const base = { ...this.addr(key), formula: displayFormula(f), cached: raw?.cached?.value ?? null, computed: engineToCellValue(computed) };
+      issues.set(key, { ...base, status: st, ...(detail ? { detail } : {}), ...(near ? { nearMatch: true } : {}) });
     }
 
     // Formula cells that never reach the engine: shared formulas without their master, and

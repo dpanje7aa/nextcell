@@ -434,6 +434,8 @@ export type UdfImplementation = (...args: CellValue[]) => CellValue;
 export interface Workbook {
   readonly id: string;
   readonly path: string;
+  /** Optional (calc-core): true for the read-only view from CalcCore.previewWorkbook. */
+  readonly preview?: boolean;
   getSheets(): SheetInfo[];
   getCell(sheet: string, ref: string): CellData;
   /** Row-major grid covering the range. */
@@ -494,8 +496,51 @@ export interface Workbook {
   verifySaved?(path: string): SaveVerification;
 }
 
+/** Optional (calc-core): a step of loadWorkbook, reported before the step starts. */
+export interface LoadProgress {
+  /**
+   * unzip: decompressing the file; read: reading sheets (values, formulas, formatting);
+   * engine: the calculation engine parsing the file; calculate: analysing formulas and the
+   * first full recalculation.
+   */
+  phase: 'unzip' | 'read' | 'engine' | 'calculate';
+  /** 1-based step number and the number of steps. */
+  step: number;
+  steps: number;
+}
+
+export interface LoadOptions {
+  /** Called before each step; loadWorkbook yields to the event loop after calling it. */
+  onProgress?: (p: LoadProgress) => void;
+}
+
+/** Optional (calc-core): sizes from the zip directory of a workbook file, and what loading it should need. */
+export interface LoadEstimate {
+  fileBytes: number;
+  uncompressedBytes: number;
+  /** Uncompressed size of the sheet XML parts: what load time and memory scale with. */
+  sheetXmlBytes: number;
+  sheetParts: number;
+  /** Rough number of stored cells. */
+  estimatedCells: number;
+  /** Rough JavaScript heap the full workbook needs, in MB (upper end; formula-dense sheets). */
+  estimatedHeapMB: number;
+  /** Rough heap the read-only preview needs, in MB. */
+  estimatedPreviewHeapMB: number;
+}
+
 export interface CalcCore {
-  loadWorkbook(path: string): Promise<Workbook>;
+  loadWorkbook(path: string, opts?: LoadOptions): Promise<Workbook>;
+  /**
+   * Optional (calc-core): a read-only view of the file as saved (Workbook.preview is true):
+   * getSheets, getCell(s), definedNames, workbookStyles, sheetLayout and getStyles answer from the
+   * file's saved values and formatting, without the calculation engine; every other method throws.
+   * Ready several times sooner and in about a third of the memory of loadWorkbook. Conditional
+   * formats that depend on a formula are not shown.
+   */
+  previewWorkbook?(path: string): Promise<Workbook>;
+  /** Optional (calc-core): sizes and a memory estimate without decompressing or parsing anything. */
+  estimateLoad?(path: string): LoadEstimate;
   /**
    * Optional (calc-core): a new workbook with one empty sheet ("Sheet1"), Calibri 11. It has no
    * saved values, so its parity report has basis "new" and counts nothing.
