@@ -113,6 +113,25 @@ describe('scalability on large synthetic workbooks (1 GB heap cap)', () => {
     checkBudgets(r);
   });
 
+  it('a model-shaped workbook of 464,000 formulas loads and verifies inside a 640 MB heap', () => {
+    // 8 sheets x 1,000 rows x 60 monthly columns rolling forward, linked sheet to sheet
+    // (scripts/profile-load.ts). Before the byte scanner and the compact formula records this
+    // needed about 1 GB of heap; it now retains about 325 MB. Measured: read 0.3 s, engine 0.7 s,
+    // graph + first recalculation 1.1 s, verification 0.6 s, one edit 0.14 s.
+    const file = join(tempDir(), 'model.xlsx');
+    const r = spawnSync(join(pkg, 'node_modules', '.bin', 'tsx'), ['--max-old-space-size=640', join(pkg, 'scripts', 'profile-load.ts'), '8', '1000', '60', file], { cwd: pkg, encoding: 'utf8', timeout: 110_000 });
+    const line = r.stdout.split('\n').find((l) => l.startsWith('RESULT '));
+    if (!line) throw new Error(`child failed (status ${r.status}, signal ${r.signal}):\n${r.stdout.slice(-2000)}\n${r.stderr.slice(-2000)}`);
+    const res = JSON.parse(line.slice(7)) as { timings: Record<string, number>; formulas: number; match: number; maxRssMB: number };
+    console.log(`model 8x1000x60: ${line.slice(7)}`);
+    expect(res.formulas).toBe(8 * 1000 * 58);
+    expect(res.match).toBe(res.formulas);
+    const t = res.timings;
+    expect(t['reader: XML -> raw cells']! + t['engine: IronCalc fromXlsx']! + t['host: graph + first full recalc']! + t['parity report']!).toBeLessThan(BUDGET_MS);
+    expect(t['setCell (one input)']!).toBeLessThan(2000);
+    expect(t.getSheets!).toBeLessThan(1000);
+  });
+
   it('a UDF reading whole columns gets them clipped to the used range', async () => {
     const cells: SynthCell[] = [];
     for (let r = 1; r <= 1000; r++) cells.push({ ref: `A${r}`, v: r }, { ref: `B${r}`, v: 1 });

@@ -1,10 +1,11 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } from 'electron';
 import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentEvent, AgentStatus, PushChannel, RendererApi } from '@shared/ipc';
 import { ConfirmQueue } from './confirmQueue';
-import { createRemoteCore } from './core/remote';
+import { createRemoteCore, OpenCancelledError } from './core/remote';
 import { spawnUtilityEngine } from './core/electronSpawn';
 import { AppSession } from './session';
 import { createWorkbookMcpServer } from './mcp/tools';
@@ -68,6 +69,7 @@ async function newWorkbook() {
 async function saveCommit(choice: 'copy' | 'overwrite' | 'same') {
   const s = session.summary;
   if (!s) throw new Error('No workbook is open.');
+  session.requireEditable();
   let target: string;
   if (choice === 'copy') {
     const res = await dialog.showSaveDialog(win!, {
@@ -90,16 +92,51 @@ async function saveCommit(choice: 'copy' | 'overwrite' | 'same') {
   return session.saveTo(s.path);
 }
 
+/**
+ * Resolves when the workbook can be edited (or is shown read-only for good: too large), and with
+ * null when the user kept the current workbook or a later open/new workbook replaced this one.
+ * The read-only preview appears earlier, through the 'workbook' push.
+ */
 async function openWorkbook(path: string) {
   if (!confirmDiscard('open another workbook')) return null;
-  const summary = await session.open(path);
-  // Requests about the previous workbook can no longer be answered meaningfully.
-  confirms.cancelAll('workbook-closed');
-  agent.attach(session.workDir!, summary.contentHash);
+  let shown = false;
+  let summary;
+  try {
+    summary = await session.open(path, {
+      onShown: () => {
+        shown = true;
+        // Requests about the previous workbook can no longer be answered meaningfully.
+        confirms.cancelAll('workbook-closed');
+        agent.attach(session.workDir!, session.contentHash ?? undefined);
+      },
+    });
+  } catch (err) {
+    if (err instanceof OpenCancelledError) return null;
+    // The previous workbook is back on screen: so is its conversation.
+    if (shown && session.workDir && session.workbook) agent.attach(session.workDir, session.contentHash ?? undefined);
+    throw err;
+  }
   if (summary.coreNote) agent.emit('event', { kind: 'status', text: summary.coreNote });
   const autostart = process.env.AGENT_AUTOSTART !== '0';
-  if (autostart && !summary.stale && session.spec!.components.length === 0 && !agent.status().canResume) void agent.start();
+  if (autostart && !summary.readOnly && !summary.stale && session.spec!.components.length === 0 && !agent.status().canResume) void agent.start();
   return summary;
+}
+
+/** The agent and anything else that needs the calculation engine wait until the workbook has loaded. */
+function requireLoaded(): void {
+  const ro = session.summary?.readOnly;
+  if (ro) throw new Error(ro.reason);
+}
+
+/** Cached parity reports name the builds that computed them; an upgrade recomputes. */
+function cacheVersion(): string {
+  let ironcalc = 'unknown';
+  try {
+    ironcalc = (createRequire(import.meta.url)('@ironcalc/nodejs/package.json') as { version: string }).version;
+  } catch {
+    /* unknown build: reports are still keyed by the app version */
+  }
+  return `nextcell ${app.getVersion()} / ironcalc ${ironcalc}`;
 }
 
 type Handlers = { [K in keyof RendererApi]?: (...args: never[]) => unknown };
@@ -114,7 +151,7 @@ const handlers: Handlers = {
     return openWorkbook(res.filePaths[0]);
   },
   openPath: (path: string) => openWorkbook(path),
-  getState: () => ({ workbook: session.summary, spec: session.spec, history: session.history(), agent: agent.status(), revision: session.revision, confirms: confirms.list() }),
+  getState: () => ({ workbook: session.summary, spec: session.spec, history: session.history(), agent: agent.status(), revision: session.revision, confirms: confirms.list(), loadStatus: session.loadStatus }),
   getCells: (sheet: string, range: string) => session.requireWorkbook().getCells(session.canonicalSheet(sheet), range),
   getCell: (sheet: string, ref: string) => session.requireWorkbook().getCell(session.canonicalSheet(sheet), ref),
   resolve: (ref: string) => {
@@ -128,6 +165,7 @@ const handlers: Handlers = {
   bindingLabel: (ref: string) => session.bindingLabel(ref),
   resolveStale: async (choice: 'keep' | 'rebuild') => {
     if (choice !== 'keep' && choice !== 'rebuild') throw new Error('Unknown choice');
+    if (choice === 'rebuild') requireLoaded();
     if (choice === 'rebuild') agent.stop();
     session.resolveStale(choice);
     // Either way the old conversation (about other file contents) is not resumed.
@@ -135,6 +173,7 @@ const handlers: Handlers = {
     if (choice === 'rebuild') void agent.start();
   },
   trace: (sheet: string, ref: string, direction: 'precedents' | 'dependents') => {
+    requireLoaded();
     const wb = session.requireWorkbook();
     const s = session.canonicalSheet(sheet);
     // Direct links only: the core's default is the full transitive closure.
@@ -149,14 +188,20 @@ const handlers: Handlers = {
     if (typeof id !== 'string' || !patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('Invalid component update');
     return session.updateComponent(id, patch);
   },
-  vbaInventory: () => session.requireWorkbook().vbaInventory(),
+  vbaInventory: () => {
+    requireLoaded();
+    return session.requireWorkbook().vbaInventory();
+  },
   updateLayout: (layout) => session.updateLayout(layout as never),
   addComponent: (input) => session.addComponent(input as never, 'Add').component,
   removeComponent: (id: string) => session.removeComponent(id),
   undo: () => session.undo(),
   redo: () => session.redo(),
-  agentStart: (prompt?: string) => agent.start(prompt),
-  agentSend: (text: string) => agent.start(text),
+  agentStart: (prompt?: string) => {
+    requireLoaded();
+    return agent.start(prompt);
+  },
+  // (agentSend comes from the agent wiring, which checks the same.)
   agentStop: () => agent.stop(),
   agentHistory: () => agent.history(),
   // ---- building and saving
@@ -271,7 +316,7 @@ app.whenReady().then(async () => {
   }
   // The calc core runs in a child process per workbook (core/worker.ts), so a
   // native abort in the engine cannot take the app down.
-  session = new AppSession(createRemoteCore(spawnUtilityEngine), dataDir, (req) => confirms.request(req));
+  session = new AppSession(createRemoteCore(spawnUtilityEngine), dataDir, (req) => confirms.request(req), { cacheVersion: cacheVersion() });
   mcp = await startMcpHttp(() =>
     createWorkbookMcpServer(session, {
       onReport: () => {
@@ -304,6 +349,7 @@ app.whenReady().then(async () => {
   session.on('cells', (p) => push('cells', p));
   session.on('history', (h) => push('history', h));
   session.on('workbook', (w) => push('workbook', w));
+  session.on('load-progress', (s) => push('load-progress', s));
   session.on('engine-error', (m) => {
     agent.stop();
     confirms.cancelAll('workbook-closed');

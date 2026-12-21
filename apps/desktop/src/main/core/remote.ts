@@ -7,10 +7,12 @@
  */
 import { basename } from 'node:path';
 import type {
-  CalcCore, CellAddress, CellData, CellState, DefinedName, FormattingIssue, OpsResult, ParityReport, RangeStyles, SavePreview, SaveVerification, SetCellResult,
+  CalcCore, CellAddress, LoadProgress, CellData, CellState, DefinedName, FormattingIssue, OpsResult, ParityReport, RangeStyles, SavePreview, SaveVerification, SetCellResult,
   SheetInfo, SheetLayout, UnsupportedSheet, VbaModule, Workbook, WorkbookOp, WorkbookProvenance, WorkbookSnapshot, WorkbookStyles,
 } from '@contract';
-import type { FromWorker, LoadResult, RemoteMethod, ToWorker } from './protocol';
+import type { EngineEstimate, FromWorker, LoadResult, RemoteMethod, ToWorker } from './protocol';
+
+export type { EngineEstimate } from './protocol';
 
 /** Async workbook handle. Sheet list and defined names are cached so binding resolution stays synchronous. */
 export interface EngineWorkbook {
@@ -20,6 +22,10 @@ export interface EngineWorkbook {
   readonly coreNote?: string;
   /** Engine process id (diagnostics and tests); undefined in-process. */
   readonly pid?: number;
+  /** The read-only view of the file as saved (previewWorkbook): reads work, everything else throws. */
+  readonly preview: boolean;
+  /** V8 heap limit of the engine process in MB (undefined in-process). */
+  readonly heapLimitMB?: number;
   getSheets(): SheetInfo[];
   definedNames(): DefinedName[];
   getCell(sheet: string, ref: string): Promise<CellData>;
@@ -63,10 +69,33 @@ export interface EngineWorkbook {
   clone(): Promise<EngineWorkbook>;
 }
 
+export interface LoadOpts {
+  /** Each load step as it starts (counts as a sign of life for the watchdog). */
+  onProgress?: (p: LoadProgress) => void;
+  /** Aborting kills the engine process; the load rejects with OpenCancelledError. */
+  signal?: AbortSignal;
+}
+
+export interface PreviewOpts {
+  signal?: AbortSignal;
+  /** Called once, before the preview is read, with the file's sizes (null: the core cannot estimate). */
+  onEstimate?: (e: EngineEstimate | null) => void;
+}
+
 export interface EngineCore {
-  loadWorkbook(path: string): Promise<EngineWorkbook>;
+  loadWorkbook(path: string, opts?: LoadOpts): Promise<EngineWorkbook>;
+  /** The read-only view of the file as saved; null when the core has none. */
+  previewWorkbook?(path: string, opts?: PreviewOpts): Promise<EngineWorkbook | null>;
   /** An empty workbook with one sheet (not a file until saved). */
   newWorkbook?(): Promise<EngineWorkbook>;
+}
+
+/** A load was given up because another open, a new workbook or a close replaced it. */
+export class OpenCancelledError extends Error {
+  constructor() {
+    super('Opening was cancelled.');
+    this.name = 'OpenCancelledError';
+  }
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -76,6 +105,8 @@ export class EngineCrashError extends Error {
     message: string,
     readonly exitCode: number | null,
     readonly engineMessage?: string,
+    /** The process's stderr says V8 ran out of heap. */
+    readonly outOfMemory = false,
   ) {
     super(message);
     this.name = 'EngineCrashError';
@@ -91,10 +122,12 @@ export interface ChildHandle {
   kill(): void;
   readonly pid?: number;
 }
-export type SpawnEngine = () => ChildHandle;
+/** What an engine process is for (the Electron spawner sizes the heap by it). */
+export type EngineRole = 'load' | 'preview' | 'new' | 'verify';
+export type SpawnEngine = (role?: EngineRole) => ChildHandle;
 
 export interface RemoteOptions {
-  /** Opening a file (default 5 min). */
+  /** Opening a file (default 10 min). */
   loadTimeoutMs?: number;
   /** Quick reads: cells, traces (default 2 min). */
   callTimeoutMs?: number;
@@ -110,16 +143,28 @@ export function panicMessage(stderr: string): string | undefined {
   return fatal?.[1]?.trim();
 }
 
+/**
+ * V8's out-of-memory report on stderr. Node prints "FATAL ERROR: Reached heap limit Allocation
+ * failed - JavaScript heap out of memory"; an Electron utility process prints "OOM error in V8:
+ * ... Allocation failed - JavaScript heap out of memory" and exits with code 5.
+ */
+export function isOutOfMemory(stderr: string): boolean {
+  return /JavaScript heap out of memory|Reached heap limit|OOM error in V8|Allocation failed/i.test(stderr);
+}
+
 function exitText(code: number | null): string {
   if (code === 134 || code === 6) return `aborted, exit code ${code}`;
   return code === null ? 'killed' : `exit code ${code}`;
 }
 
+type Reply = Extract<FromWorker, { ok: true }>;
+
 interface Pending {
-  resolve(v: FromWorker & { ok: true }): void;
+  resolve(v: Reply): void;
   reject(e: Error): void;
   timeoutMs: number;
   what: string;
+  progress?: (p: LoadProgress) => void;
 }
 
 class Connection {
@@ -142,6 +187,15 @@ class Connection {
     child.onMessage((msg) => {
       const p = this.pending.get(msg.id);
       if (!p) return;
+      if ('progress' in msg) {
+        // A long load reports each step: progress shows the engine is alive, so the timer restarts.
+        if (this.watched === msg.id) {
+          this.watched = 0;
+          this.arm();
+        }
+        p.progress?.(msg.progress);
+        return;
+      }
       this.pending.delete(msg.id);
       this.arm();
       if (msg.ok) p.resolve(msg);
@@ -181,8 +235,9 @@ class Connection {
     this.dead = true;
     if (this.watchdog) clearTimeout(this.watchdog);
     const engineMessage = panicMessage(this.stderr);
-    const detail = reason ?? `${exitText(code)}${engineMessage ? `: ${engineMessage}` : ''}`;
-    const err = new EngineCrashError(this.describeCrash(this.loaded ? 'call' : 'load', detail), code, engineMessage);
+    const oom = !reason && isOutOfMemory(this.stderr);
+    const detail = reason ?? `${exitText(code)}${oom ? ': out of memory' : engineMessage ? `: ${engineMessage}` : ''}`;
+    const err = new EngineCrashError(this.describeCrash(this.loaded ? 'call' : 'load', detail), code, engineMessage, oom);
     for (const p of this.pending.values()) p.reject(err);
     this.pending.clear();
     if (!this.closing && this.loaded) this.exitListeners.forEach((l) => l(err));
@@ -192,21 +247,22 @@ class Connection {
     this.exitListeners.push(cb);
   }
 
-  request(msg: DistributiveOmit<ToWorker, 'id'>, timeoutMs: number, what: string): Promise<FromWorker & { ok: true }> {
+  request(msg: DistributiveOmit<ToWorker, 'id'>, timeoutMs: number, what: string, progress?: (p: LoadProgress) => void): Promise<Reply> {
     if (this.dead) return Promise.reject(new EngineCrashError(`The calculation engine for ${this.fileName} is no longer running. Reopen the workbook.`, null));
     const id = this.seq++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, timeoutMs, what });
+      this.pending.set(id, { resolve, reject, timeoutMs, what, progress });
       this.arm();
       this.child.send({ ...msg, id } as ToWorker);
     });
   }
 
-  close(): void {
+  close(reason: Error = new Error('Workbook closed')): void {
+    if (this.closing) return;
     this.closing = true;
     this.dead = true;
     if (this.watchdog) clearTimeout(this.watchdog);
-    for (const p of this.pending.values()) p.reject(new Error('Workbook closed'));
+    for (const p of this.pending.values()) p.reject(reason);
     this.pending.clear();
     this.child.kill();
   }
@@ -216,11 +272,14 @@ class Connection {
 const QUICK: ReadonlySet<RemoteMethod> = new Set(['getSheets', 'getCell', 'getCells', 'definedNames', 'precedents', 'dependents', 'getCellState', 'sheetLayout', 'getStyles', 'provenance', 'unsupportedSheets']);
 
 export function createRemoteCore(spawn: SpawnEngine, opts: RemoteOptions = {}): EngineCore {
-  const loadTimeout = opts.loadTimeoutMs ?? 300_000;
+  const loadTimeout = opts.loadTimeoutMs ?? 600_000;
   const callTimeout = opts.callTimeoutMs ?? 120_000;
   const heavyTimeout = opts.heavyTimeoutMs ?? 900_000;
-  const start = async (msg: { op: 'load'; path: string } | { op: 'new' }, fileName: string): Promise<EngineWorkbook> => {
-    const child = spawn();
+  type StartMsg = { op: 'load'; path: string; progress?: boolean } | { op: 'new' } | { op: 'preview'; path: string };
+  const start = async (msg: StartMsg, fileName: string, opts: LoadOpts & PreviewOpts = {}): Promise<EngineWorkbook | null> => {
+    const { signal } = opts;
+    if (signal?.aborted) throw new OpenCancelledError();
+    const child = spawn(msg.op === 'new' ? 'new' : msg.op === 'preview' ? 'preview' : opts.onProgress ? 'load' : 'verify');
     const conn = new Connection(child, fileName, (phase, detail) =>
       phase === 'load'
         ? msg.op === 'new'
@@ -228,19 +287,36 @@ export function createRemoteCore(spawn: SpawnEngine, opts: RemoteOptions = {}): 
           : `Could not open ${fileName}: the calculation engine crashed while reading it (${detail}). The file is probably damaged or uses something the engine cannot read. NextCell is still running; try re-saving the file in Excel.`
         : `The calculation engine stopped while working on ${fileName} (${detail}). NextCell is still running; reopen the workbook to continue.`,
     );
-    let info: LoadResult;
+    // Only until the workbook is handed over: a late abort must not kill a workbook in use.
+    const onAbort = () => conn.close(new OpenCancelledError());
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let info: LoadResult | null;
     try {
-      info = (await conn.request(msg, loadTimeout, msg.op === 'new' ? 'new workbook' : 'open')).result as LoadResult;
+      if (msg.op === 'preview') {
+        // Answered before the preview (the engine handles requests in order).
+        void conn.request({ op: 'estimate', path: msg.path }, callTimeout, 'size estimate').then(
+          (r) => opts.onEstimate?.(r.result as EngineEstimate | null),
+          () => opts.onEstimate?.(null),
+        );
+      }
+      info = (await conn.request(msg, loadTimeout, msg.op === 'new' ? 'new workbook' : msg.op === 'preview' ? 'preview' : 'open', opts.onProgress)).result as LoadResult | null;
     } catch (err) {
       conn.close();
       throw err;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+    if (!info) {
+      conn.close();
+      return null;
     }
     conn.loaded = true;
     return remoteWorkbook(conn, child.pid, info, 0, { callTimeout, heavyTimeout });
   };
   return {
-    loadWorkbook: (path: string) => start({ op: 'load', path }, basename(path)),
-    newWorkbook: () => start({ op: 'new' }, 'the new workbook'),
+    loadWorkbook: async (path, opts = {}) => (await start({ op: 'load', path, ...(opts.onProgress ? { progress: true } : {}) }, basename(path), opts))!,
+    previewWorkbook: (path, opts = {}) => start({ op: 'preview', path }, basename(path), opts),
+    newWorkbook: async () => (await start({ op: 'new' }, 'the new workbook'))!,
   };
 }
 
@@ -263,6 +339,8 @@ function remoteWorkbook(conn: Connection, pid: number | undefined, info: LoadRes
     coreNote: info.coreNote,
     pid,
     isNew: info.isNew === true,
+    preview: info.preview === true,
+    heapLimitMB: info.heapLimitMB,
     getSheets: () => sheets,
     definedNames: () => names,
     getCell: (s, r) => call('getCell', s, r),
@@ -336,6 +414,7 @@ export function createLocalCore(core: CalcCore, coreKind: 'real' | 'fake' = 'fak
       path: wb.path,
       coreKind,
       isNew: wb.isNew === true,
+      preview: wb.preview === true,
       getSheets: () => wb.getSheets(),
       definedNames: () => names,
       getCell: (s, r) => a(() => wb.getCell(s, r)),
@@ -392,8 +471,28 @@ export function createLocalCore(core: CalcCore, coreKind: 'real' | 'fake' = 'fak
       onLost: () => {},
     };
   };
+  const settle = (wb: Workbook, signal?: AbortSignal): EngineWorkbook => {
+    if (!signal?.aborted) return wrap(wb);
+    wb.close();
+    throw new OpenCancelledError();
+  };
   return {
-    loadWorkbook: async (path: string) => wrap(await core.loadWorkbook(path)),
+    loadWorkbook: async (path, opts = {}) => {
+      if (opts.signal?.aborted) throw new OpenCancelledError();
+      return settle(await core.loadWorkbook(path, opts.onProgress ? { onProgress: opts.onProgress } : undefined), opts.signal);
+    },
+    previewWorkbook: async (path, opts = {}) => {
+      if (opts.signal?.aborted) throw new OpenCancelledError();
+      let est: EngineEstimate | null = null;
+      try {
+        est = core.estimateLoad?.(path) ?? null;
+      } catch {
+        /* the preview reports the file's problem */
+      }
+      opts.onEstimate?.(est);
+      if (!core.previewWorkbook) return null;
+      return settle(await core.previewWorkbook(path), opts.signal);
+    },
     ...(core.newWorkbook ? { newWorkbook: async () => wrap(await core.newWorkbook!()) } : {}),
   };
 }

@@ -5,9 +5,10 @@
  * panic that cannot be caught); because it runs here, the main process only
  * sees this child exit and reports it.
  */
+import { getHeapStatistics } from 'node:v8';
 import type { CalcCore, Workbook, WorkbookOp, WorkbookSnapshot } from '@contract';
 import { selectCore } from './select';
-import { REMOTE_METHODS, type FromWorker, type LoadResult, type ToWorker } from './protocol';
+import { REMOTE_METHODS, type EngineEstimate, type FromWorker, type LoadResult, type ToWorker } from './protocol';
 
 interface Port {
   on(cb: (msg: ToWorker) => void): void;
@@ -40,8 +41,15 @@ const supportsOf = (wb: Workbook) => ({
 /** Methods after which sheets and names are sent back (edits can add sheets or grow used ranges). */
 const MUTATING = new Set(['setCell', 'restoreCellState', 'recalc', 'applyOps', 'restoreSnapshot']);
 
+const heapLimitMB = () => Math.round(getHeapStatistics().heap_size_limit / 1048576);
+
 async function handle(msg: ToWorker): Promise<FromWorker> {
-  if (msg.op === 'load' || msg.op === 'new') {
+  if (msg.op === 'estimate') {
+    const { core } = await selectCore();
+    const est: EngineEstimate | null = core.estimateLoad ? { ...core.estimateLoad(msg.path), heapLimitMB: heapLimitMB() } : null;
+    return { id: msg.id, ok: true, result: est };
+  }
+  if (msg.op === 'load' || msg.op === 'new' || msg.op === 'preview') {
     if (books.has(0)) throw new Error('This engine process already holds a workbook');
     const selected = await selectCore();
     const core: CalcCore = selected.core;
@@ -49,9 +57,19 @@ async function handle(msg: ToWorker): Promise<FromWorker> {
     if (msg.op === 'new') {
       if (!core.newWorkbook) throw new Error('This calculation engine cannot create new workbooks');
       wb = await core.newWorkbook();
-    } else wb = await core.loadWorkbook(msg.path);
+    } else if (msg.op === 'preview') {
+      if (!core.previewWorkbook) return { id: msg.id, ok: true, result: null };
+      wb = await core.previewWorkbook(msg.path);
+    } else {
+      const id = msg.id;
+      // calc-core yields to the event loop after each report, so these go out while it works.
+      wb = await core.loadWorkbook(msg.path, msg.progress ? { onProgress: (progress) => io.post({ id, progress }) } : undefined);
+    }
     books.set(0, wb);
-    const result: LoadResult = { id: wb.id, path: wb.path, coreKind: selected.kind, coreNote: selected.note, sheets: wb.getSheets(), definedNames: wb.definedNames(), supports: supportsOf(wb), isNew: wb.isNew === true };
+    const result: LoadResult = {
+      id: wb.id, path: wb.path, coreKind: selected.kind, coreNote: selected.note, sheets: wb.getSheets(), definedNames: wb.definedNames(), supports: supportsOf(wb),
+      isNew: wb.isNew === true, preview: wb.preview === true, heapLimitMB: heapLimitMB(),
+    };
     return { id: msg.id, ok: true, result };
   }
   if (msg.op === 'drop-snapshots') {

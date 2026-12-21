@@ -78,7 +78,41 @@ function tableArea(t: TableDef, spec: string, homeRow: number): Area {
   return { r1: t.area.r1, r2: t.area.r2, c1, c2 };
 }
 
-export function analyzeFormula(formula: string, home: number, ctx: AnalysisContext, homeRow = 0, _seen: Set<string> = new Set()): FormulaInfo {
+const NO_STRINGS: string[] = Object.freeze([]) as unknown as string[];
+const functionSets = new Map<string, Set<string>>();
+
+/**
+ * Makes a finished FormulaInfo cheap to keep for every formula cell of a large workbook:
+ * the set of function names is shared between all formulas calling the same functions,
+ * empty lists are one shared array, and the syntax tree is dropped (nothing reads it later).
+ * The result must be treated as read-only.
+ */
+function compact(info: FormulaInfo): FormulaInfo {
+  const key = info.functions.size ? [...info.functions].sort().join(',') : '';
+  let functions = functionSets.get(key);
+  if (!functions) functionSets.set(key, (functions = info.functions));
+  // A fresh object without the syntax tree (deleting the property would leave a slow, large object).
+  const out: FormulaInfo = {
+    areas: info.areas.slice(), // trimmed to its length
+    functions,
+    volatile: info.volatile,
+    dynamic: info.dynamic,
+    external: info.external,
+    namesUsed: info.namesUsed.length ? info.namesUsed : NO_STRINGS,
+    unknownNames: info.unknownNames.length ? info.unknownNames : NO_STRINGS,
+  };
+  if (info.parseError !== undefined) out.parseError = info.parseError;
+  if (info.missingSheets) out.missingSheets = info.missingSheets;
+  return out;
+}
+
+export function analyzeFormula(formula: string, home: number, ctx: AnalysisContext, homeRow = 0, _seen?: Set<string>): FormulaInfo {
+  const top = _seen === undefined;
+  const info = analyze(formula, home, ctx, homeRow, _seen ?? new Set());
+  return top ? compact(info) : info;
+}
+
+function analyze(formula: string, home: number, ctx: AnalysisContext, homeRow: number, _seen: Set<string>): FormulaInfo {
   const info: FormulaInfo = { areas: [], functions: new Set(), volatile: false, dynamic: false, external: false, namesUsed: [], unknownNames: [] };
   let ast: Node;
   try {
@@ -103,7 +137,7 @@ export function analyzeFormula(formula: string, home: number, ctx: AnalysisConte
   };
   const addArea = (sheet: number, a: Area) => {
     if (sheet < 0) { info.dynamic = true; return; }
-    info.areas.push({ sheet, ...a });
+    info.areas.push({ sheet, r1: a.r1, c1: a.c1, r2: a.r2, c2: a.c2 });
   };
   walk(ast, (n, parent) => {
     switch (n.type) {
@@ -116,7 +150,7 @@ export function analyzeFormula(formula: string, home: number, ctx: AnalysisConte
           const def = findName(ctx, n.name, home)!;
           if (!_seen.has(def.name.toLowerCase())) {
             _seen.add(def.name.toLowerCase());
-            merge(info, analyzeFormula(def.refersTo, def.scope ?? home, ctx, homeRow, _seen));
+            merge(info, analyze(def.refersTo, def.scope ?? home, ctx, homeRow, _seen));
           }
           info.namesUsed.push(def.name);
         }
@@ -153,7 +187,7 @@ export function analyzeFormula(formula: string, home: number, ctx: AnalysisConte
         const key = `${def.scope}:${def.name.toLowerCase()}`;
         if (_seen.has(key)) break;
         _seen.add(key);
-        merge(info, analyzeFormula(def.refersTo, def.scope ?? home, ctx, homeRow, _seen));
+        merge(info, analyze(def.refersTo, def.scope ?? home, ctx, homeRow, _seen));
         break;
       }
       case 'structref': {

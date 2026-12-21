@@ -59,8 +59,10 @@ export function startSave(as = false): void {
 export function useFileCommands(): void {
   useEffect(() => {
     const run = (cmd: 'new' | 'save' | 'save-as') => {
+      const wb = getState().workbook;
       if (cmd === 'new') void newWorkbook();
-      else if (getState().workbook?.canBuild) startSave(cmd === 'save-as');
+      else if (wb?.readOnly) toast(wb.readOnly.kind === 'loading' ? 'Saving is available once the workbook has loaded.' : 'This workbook is too large to recalculate in NextCell, so it cannot be saved from here.');
+      else if (wb?.canBuild) startSave(cmd === 'save-as');
     };
     const off = window.api.on('file-command', run);
     const key = (e: KeyboardEvent) => {
@@ -84,7 +86,8 @@ export function useFileCommands(): void {
 
 // ---------------------------------------------------------------- title bar pieces
 export function NewWorkbookButton({ primary }: { primary?: boolean }) {
-  const loading = useStore((s) => s.loading);
+  // With a workbook on screen a new one may replace a file that is still loading (that load is cancelled).
+  const loading = useStore((s) => s.loading && !s.workbook);
   return (
     <button className={`btn ${primary ? 'primary' : ''}`} onClick={() => void newWorkbook()} disabled={loading} data-testid="new-workbook" title="Start an empty workbook (⌘N)">
       New workbook
@@ -94,7 +97,13 @@ export function NewWorkbookButton({ primary }: { primary?: boolean }) {
 
 export function SaveButton() {
   const wb = useStore((s) => s.workbook);
-  if (!wb || !wb.canBuild) return null;
+  if (!wb || (!wb.canBuild && !wb.readOnly)) return null;
+  if (wb.readOnly)
+    return (
+      <button className="btn" disabled data-testid="save-button" title={wb.readOnly.kind === 'loading' ? 'Saving is available once the workbook has loaded' : 'Too large to recalculate in NextCell: cannot be saved from here'}>
+        Save
+      </button>
+    );
   return (
     <button className={`btn ${wb.dirty || wb.isNew ? 'primary' : ''}`} onClick={() => startSave(false)} data-testid="save-button" title="Save (⌘S) · Save As (⇧⌘S)">
       Save

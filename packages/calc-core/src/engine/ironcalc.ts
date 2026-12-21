@@ -38,6 +38,9 @@ class IronCalcEngine implements Engine {
     const m = this.m();
     const v = m.getCellValue(sheet, row, col);
     if (v === null || v === undefined) return { type: 'empty', value: null };
+    // Numbers and booleans need no second call into the engine: only a string can be text or an error.
+    if (typeof v === 'number') return { type: 'number', value: v };
+    if (typeof v === 'boolean') return { type: 'boolean', value: v };
     const t = m.getCellType(sheet, row, col) as unknown as number;
     if (t === CT_ERROR) return { type: 'error', value: String(v) };
     if (t === CT_BOOL || typeof v === 'boolean') return { type: 'boolean', value: Boolean(v) };

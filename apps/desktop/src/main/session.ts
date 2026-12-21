@@ -6,14 +6,15 @@ import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
-import type { CellAddress, CellState, OpsResult, ParityReport, SetCellResult, VbaModule, WorkbookOp } from '@contract';
-import type { EngineCore, EngineWorkbook } from './core/remote';
+import type { CellAddress, CellState, OpsResult, ParityReport, ParityStatus, SetCellResult, VbaModule, WorkbookOp } from '@contract';
+import { EngineCrashError, OpenCancelledError, type EngineCore, type EngineEstimate, type EngineWorkbook } from './core/remote';
 import { cellToRef, parseCell, parseQualified, parseRange, rangeSize, splitSheet } from '@shared/a1';
 import { componentRefs, DashboardSpec, emptySpec, type ComponentSpec, type LayoutItem, type NewComponentInput, type Rect } from '@shared/spec';
-import type { CellPatch, DraftReview, HistoryState, ResolvedBinding, SaveOutcome, SavePrepare, StaleInfo, WorkbookSummary } from '@shared/ipc';
+import type { CellPatch, DraftReview, HistoryState, LoadStatus, ResolvedBinding, SaveOutcome, SavePrepare, StaleInfo, WorkbookSummary } from '@shared/ipc';
 import { Draft } from './draft';
 import type { ConfirmAnswer, ConfirmInput } from './confirmQueue';
 import { applyAdd, applyLayout, applyMove, applyRemove, applyUpdate, buildComponent, layoutEqual } from './specStore';
+import { ParityCache } from './parityCache';
 
 interface HistoryEntry {
   label: string;
@@ -57,6 +58,73 @@ export interface SessionEvents {
   history: [HistoryState];
   workbook: [WorkbookSummary | null];
   'engine-error': [string];
+  'load-progress': [LoadStatus | null];
+}
+
+type ReadOnly = NonNullable<WorkbookSummary['readOnly']>;
+type Settled<T> = { ok: true; v: T } | { ok: false; e: unknown };
+const settle = <T>(p: Promise<T>): Promise<Settled<T>> => p.then((v) => ({ ok: true as const, v }), (e: unknown) => ({ ok: false as const, e }));
+
+/** Four engine steps (calc-core's LoadProgress), then the check against the saved values. */
+const LOAD_STEPS = 5;
+const PHASE_LABEL: Record<LoadStatus['phase'], string> = {
+  unzip: 'unzipping the file',
+  read: 'reading sheets',
+  engine: 'starting the calculation engine',
+  calculate: 'calculating formulas',
+  verify: "verifying against Excel's saved values",
+};
+const LOADING_REASON = 'The workbook is still loading. You are seeing the values Excel saved; editing and the assistant are available once it has loaded.';
+/** Heap ceiling of an engine process when it does not report one (Electron 45, pointer compression). */
+const DEFAULT_HEAP_MB = 4192;
+/** The full load is not tried when the estimate is this far above the heap (about 6 GB at the 4 GB ceiling): it would only run out of memory. */
+const SKIP_FULL_FACTOR = 1.45;
+/** A crash with no other explanation is taken as out of memory when the estimate reaches this share of the heap. */
+const LIKELY_OOM_FACTOR = 0.75;
+
+function tooLargeReason(est: EngineEstimate | null): string {
+  const n = est?.estimatedCells ?? 0;
+  const cells = n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)} million` : (n >= 1000 ? Math.round(n / 1000) * 1000 : n).toLocaleString('en-US'); // an estimate: no false precision
+  return `This workbook is too large to recalculate in NextCell${n ? ` (about ${cells} cells)` : ''}. You are seeing the values Excel saved; editing and the assistant are unavailable.`;
+}
+
+/** Formats calc-core cannot read, with what to do instead (checked before any engine starts). */
+function unsupportedFormat(path: string, head: Uint8Array): string | null {
+  const name = basename(path);
+  const ext = /\.(xlsb|xls)$/i.exec(path)?.[1]?.toLowerCase();
+  if (ext) return `NextCell cannot open ${name}: .${ext} workbooks are not supported. Open it in Excel and save it as .xlsx or .xlsm first.`;
+  // An OLE container under another name: an old .xls renamed, or a password-protected workbook.
+  if (head[0] === 0xd0 && head[1] === 0xcf && head[2] === 0x11 && head[3] === 0xe0)
+    return `NextCell cannot open ${name}: it is password-protected or an old-format (.xls) workbook. In Excel, remove the password or save it as .xlsx or .xlsm first.`;
+  return null;
+}
+
+const NO_PARITY_COUNTS: Record<ParityStatus, number> = { match: 0, mismatch: 0, 'no-cache': 0, volatile: 0, 'unsupported-fn': 0, 'external-link': 0 };
+
+/** Everything that belongs to the open workbook; put aside while another file loads, so a failed open can go back to it. */
+interface Aside {
+  workbook: EngineWorkbook;
+  summary: WorkbookSummary | null;
+  spec: DashboardSpec | null;
+  parity: ParityReport | null;
+  contentHash: string | null;
+  stale: StaleInfo | null;
+  workDir: string | null;
+  originalInputs: Map<string, string>;
+  edited: Set<string>;
+  undoStack: HistoryEntry[];
+  redoStack: HistoryEntry[];
+  changeCount: number;
+  savedCount: number;
+  ownPath: string | null;
+  autoAccept: boolean;
+  parityBasis: 'file' | 'new' | 'saved';
+  draft: Draft | null;
+}
+
+export interface SessionOptions {
+  /** Names the app and engine builds: a parity report cached on disk by another version is not reused. */
+  cacheVersion?: string;
 }
 
 export class AppSession extends EventEmitter<SessionEvents> {
@@ -71,8 +139,15 @@ export class AppSession extends EventEmitter<SessionEvents> {
   stale: StaleInfo | null = null;
   /** Parity of the file as opened. Never recomputed after edits. */
   private parity: ParityReport | null = null;
-  /** Load-time parity reports by core kind + file hash, so reopening unchanged content reuses it. */
-  private parityCache = new Map<string, ParityReport>();
+  /** Load-time parity reports by core kind + file hash (memory and disk), so reopening unchanged content reuses it. */
+  private parityCache: ParityCache;
+  /** Where opening a file has got to (null when nothing is loading). */
+  loadStatus: LoadStatus | null = null;
+  /** The open in progress; abort() kills its engine processes. */
+  private loading: { token: number; abort(): void } | null = null;
+  private loadToken = 0;
+  /** What was open before a loading workbook was shown; put back if the new file fails to open. */
+  private aside: Aside | null = null;
   /** How many times the engine computed a parity report (diagnostics/tests). */
   parityRuns = 0;
   /**
@@ -103,42 +178,214 @@ export class AppSession extends EventEmitter<SessionEvents> {
     private core: EngineCore,
     private dataDir: string,
     public confirm: ConfirmFn = async () => 'cancelled',
+    opts: SessionOptions = {},
   ) {
     super();
+    this.parityCache = new ParityCache(dataDir, opts.cacheVersion ?? 'dev');
   }
 
-  async open(path: string): Promise<WorkbookSummary> {
-    const contentHash = hashBytes(readFileSync(path));
-    // Loads in a fresh engine process: if it crashes, the open workbook is untouched.
-    const wb = await this.core.loadWorkbook(path);
-    let parity: ParityReport, vba;
-    const cacheKey = `${wb.coreKind}:${contentHash}`;
+  private setLoadStatus(s: LoadStatus | null): void {
+    this.loadStatus = s;
+    this.emit('load-progress', s);
+  }
+
+  /** Give up the open in progress (its engine processes are killed; its open() rejects with OpenCancelledError). */
+  private cancelLoad(): void {
+    if (!this.loading) return;
+    this.loadToken++;
+    this.loading.abort();
+    this.loading = null;
+    this.setLoadStatus(null);
+  }
+
+  /**
+   * Open a file. Two engine processes start together: a read-only preview of the values Excel
+   * saved (ready several times sooner) and the full workbook. The preview is shown as soon as it
+   * is ready, read-only; once the full workbook is loaded and checked against the saved values it
+   * takes the preview's place. Resolves when the workbook is ready to edit, or when it is shown
+   * read-only for good because it is too large to recalculate. hooks.onShown runs when this file
+   * first replaces what was on screen.
+   *
+   * If the open fails, what was open before comes back (it stays loaded until the new file is
+   * ready). A later open, newWorkbook() or close() cancels this one: OpenCancelledError.
+   */
+  async open(path: string, hooks: { onShown?: () => void } = {}): Promise<WorkbookSummary> {
+    this.cancelLoad();
+    const token = ++this.loadToken;
+    const live = () => this.loadToken === token;
+    const fileName = basename(path);
+    const bytes = readFileSync(path);
+    const bad = unsupportedFormat(path, bytes);
+    if (bad) throw new Error(bad);
+    const contentHash = hashBytes(bytes);
+    const fullAc = new AbortController();
+    let previewAc = new AbortController();
+    this.loading = { token, abort: () => (fullAc.abort(), previewAc.abort()) };
+    const status = (phase: LoadStatus['phase'], step: number) => {
+      if (live()) this.setLoadStatus({ path, fileName, phase, step, steps: LOAD_STEPS, label: PHASE_LABEL[phase] });
+    };
+    status('unzip', 1);
+
+    let estimate: EngineEstimate | null = null;
+    let skipFull = false;
+    const onEstimate = (e: EngineEstimate | null) => {
+      estimate = e;
+      if (e && e.estimatedHeapMB > SKIP_FULL_FACTOR * (e.heapLimitMB ?? DEFAULT_HEAP_MB) && !skipFull) {
+        skipFull = true;
+        fullAc.abort();
+      }
+    };
+    // Every workbook this load gets: whatever is not handed to the session is closed at the end.
+    const pending: Promise<Settled<EngineWorkbook | null>>[] = [];
+    const adopted = new Set<EngineWorkbook>();
+    const track = <T extends EngineWorkbook | null>(p: Promise<T>) => {
+      const s = settle(p);
+      pending.push(s);
+      return s;
+    };
+    const full = track(this.core.loadWorkbook(path, { signal: fullAc.signal, onProgress: (p) => status(p.phase, p.step) }));
+    const startPreview = (signal: AbortSignal) => track(this.core.previewWorkbook ? this.core.previewWorkbook(path, { signal, onEstimate }) : Promise.resolve(null));
+    let preview = startPreview(previewAc.signal);
+    let shown = false;
+    const show = (wb: EngineWorkbook, readOnly: ReadOnly) => {
+      adopted.add(wb);
+      this.adopt(wb, path, contentHash, null, null, 'file', readOnly);
+      if (!shown) hooks.onShown?.();
+      shown = true;
+    };
+    const unchanged = () => {
+      // The file must not change between hashing it and the engines reading it.
+      if (hashBytes(readFileSync(path)) !== contentHash) throw new Error(`${fileName} changed while it was being opened. Try again once it has finished saving.`);
+    };
+
+    /** The full load cannot fit in the engine's memory: keep the saved values on screen, read-only, for good. */
+    const tooLarge = async (): Promise<WorkbookSummary> => {
+      fullAc.abort();
+      const reason = tooLargeReason(estimate);
+      let pv = this.workbook?.preview && adopted.has(this.workbook) ? this.workbook : null;
+      if (!pv) {
+        let r = await preview;
+        if (!live()) throw new OpenCancelledError();
+        // The preview was stopped because the full workbook came first: read it again.
+        if (!r.ok && r.e instanceof OpenCancelledError) {
+          previewAc = new AbortController();
+          preview = startPreview(previewAc.signal);
+          r = await preview;
+          if (!live()) throw new OpenCancelledError();
+        }
+        if (!r.ok) throw r.e;
+        if (!r.v) throw new Error(reason.replace(/ You are seeing.*$/, ' NextCell cannot show it.'));
+        pv = r.v;
+      }
+      unchanged();
+      if (this.workbook !== pv) show(pv, { kind: 'too-large', reason });
+      else {
+        this.summary = { ...this.summary!, readOnly: { kind: 'too-large', reason } };
+        this.emit('workbook', this.summary);
+      }
+      this.dropAside();
+      return this.summary!;
+    };
+
     try {
-      // The file must not change between hashing it and the engine reading it.
-      if (hashBytes(readFileSync(path)) !== contentHash) throw new Error(`${basename(path)} changed while it was being opened. Try again once it has finished saving.`);
+      let wb: EngineWorkbook;
+      try {
+        const first = await Promise.race([full.then((r) => ({ which: 'full' as const, r })), preview.then((r) => ({ which: 'preview' as const, r }))]);
+        if (!live()) throw new OpenCancelledError();
+        let r: Settled<EngineWorkbook | null>;
+        if (first.which === 'preview') {
+          if (first.r.ok && first.r.v && !skipFull) show(first.r.v, { kind: 'loading', reason: LOADING_REASON });
+          r = await full;
+          if (!live()) throw new OpenCancelledError();
+        } else {
+          r = first.r;
+          // Ready before the preview: the preview is not needed.
+          if (r.ok) previewAc.abort();
+        }
+        if (!r.ok) throw r.e;
+        wb = r.v!;
+      } catch (err) {
+        if (live() && skipFull) return await tooLarge();
+        throw err;
+      }
+      // Verification can take minutes on a big model: show the workbook meanwhile, still read-only.
+      if (!shown) show(wb, { kind: 'loading', reason: LOADING_REASON });
+      status('verify', 5);
+      unchanged();
+      const cacheKey = `${wb.coreKind}:${contentHash}`;
       const cached = this.parityCache.get(cacheKey);
       const run = async () => {
         this.parityRuns++;
         return wb.parityReport();
       };
-      [parity, vba] = await Promise.all([cached ?? run(), wb.vbaInventory()]);
+      const [parity, vba] = await Promise.all([cached ?? run(), wb.vbaInventory()]);
+      if (!live()) throw new OpenCancelledError();
+      if (!cached) this.parityCache.set(cacheKey, parity);
+      adopted.add(wb);
+      return this.finishLoad(wb, parity, vba);
     } catch (err) {
-      wb.close();
+      if (!live()) throw new OpenCancelledError();
+      const oom =
+        err instanceof EngineCrashError &&
+        (err.outOfMemory || (!err.engineMessage && !!estimate && (estimate as EngineEstimate).estimatedHeapMB >= LIKELY_OOM_FACTOR * ((estimate as EngineEstimate).heapLimitMB ?? DEFAULT_HEAP_MB)));
+      if (oom) {
+        try {
+          return await tooLarge();
+        } catch (e2) {
+          if (!live()) throw new OpenCancelledError();
+          this.abandonStandIn();
+          throw e2;
+        }
+      }
+      this.abandonStandIn();
       throw err;
+    } finally {
+      if (live()) {
+        this.loading = null;
+        this.setLoadStatus(null);
+      }
+      fullAc.abort();
+      previewAc.abort();
+      for (const p of pending) void p.then((r) => r.ok && r.v && !adopted.has(r.v) && r.v.close());
     }
-    this.parityCache.set(cacheKey, parity);
-    return this.adopt(wb, path, contentHash, parity, vba, 'file');
+  }
+
+  /** The full workbook, verified, takes the place of the preview (or of itself, shown while it was verified). */
+  private finishLoad(wb: EngineWorkbook, parity: ParityReport, vba: VbaModule[]): WorkbookSummary {
+    const standIn = this.workbook;
+    const s = this.summary!;
+    this.dropAside();
+    if (standIn && standIn !== wb) standIn.close();
+    if (standIn !== wb) wb.onLost((err) => this.lost(wb, err.message));
+    this.workbook = wb;
+    this.parity = parity;
+    this.parityBasis = 'file';
+    // The preview's style ids need not match the full workbook's: sheet views re-read styles and layout.
+    this.formatRevision++;
+    this.summary = { ...this.summaryFor(wb, s.path, s.contentHash, parity, vba, 'file', null), stale: this.stale };
+    this.revision++;
+    this.emit('workbook', this.summary);
+    this.emit('cells', { changed: [], revision: this.revision, editedCells: 0 });
+    this.emitHistory();
+    return this.summary;
   }
 
   /** An empty workbook with one sheet; not a file until saved. Parity has nothing to check against. */
   async newWorkbook(): Promise<WorkbookSummary> {
     if (!this.core.newWorkbook) throw new Error('This calculation engine cannot create new workbooks.');
-    const wb = await this.core.newWorkbook();
+    this.cancelLoad();
+    let wb: EngineWorkbook;
     let parity: ParityReport;
     try {
-      parity = await wb.parityReport();
+      wb = await this.core.newWorkbook();
+      try {
+        parity = await wb.parityReport();
+      } catch (err) {
+        wb.close();
+        throw err;
+      }
     } catch (err) {
-      wb.close();
+      this.abandonStandIn();
       throw err;
     }
     return this.adopt(wb, '', `new:${randomUUID()}`, parity, [], 'new');
@@ -149,15 +396,24 @@ export class AppSession extends EventEmitter<SessionEvents> {
     return join(this.dataDir, 'workbooks', dirId);
   }
 
-  private adopt(wb: EngineWorkbook, path: string, contentHash: string, parity: ParityReport, vba: VbaModule[], basis: 'file' | 'new'): WorkbookSummary {
-    this.closeDraft();
-    this.clearHistory();
-    this.workbook?.close();
+  /**
+   * Make wb the open workbook. readOnly: a stand-in while it loads (or for good when too large);
+   * what was open is put aside rather than closed (see open()). Otherwise what was open is closed.
+   */
+  private adopt(wb: EngineWorkbook, path: string, contentHash: string, parity: ParityReport | null, vba: VbaModule[] | null, basis: 'file' | 'new', readOnly: ReadOnly | null = null): WorkbookSummary {
+    if (readOnly) this.putAside();
+    else {
+      this.dropAside();
+      this.closeCurrent();
+    }
     this.workbook = wb;
     this.parity = parity;
     this.contentHash = contentHash;
-    this.originalInputs.clear();
-    this.edited.clear();
+    this.originalInputs = new Map();
+    this.edited = new Set();
+    this.undoStack = [];
+    this.redoStack = [];
+    this.draft = null;
     this.changeCount = 0;
     this.savedCount = 0;
     this.ownPath = null;
@@ -170,27 +426,38 @@ export class AppSession extends EventEmitter<SessionEvents> {
     this.spec = this.loadSpec() ?? emptySpec(fileName.replace(/\.[^.]+$/, ''));
     this.stale = path ? this.checkStale(path, contentHash) : null;
     if (!this.stale && path) this.writeSource({ path, contentHash });
-    this.summary = {
+    this.summary = this.summaryFor(wb, path, contentHash, parity, vba ?? [], basis, readOnly);
+    this.emit('workbook', this.summary);
+    this.emit('spec', this.spec);
+    this.emitHistory();
+    return this.summary;
+  }
+
+  private summaryFor(wb: EngineWorkbook, path: string, contentHash: string, parity: ParityReport | null, vba: VbaModule[], basis: 'file' | 'new', readOnly: ReadOnly | null): WorkbookSummary {
+    return {
       id: wb.id,
       path,
-      fileName,
+      fileName: path ? basename(path) : 'Untitled workbook',
       sheets: wb.getSheets(),
       definedNames: wb.definedNames(),
       coreKind: wb.coreKind,
       coreNote: wb.coreNote,
       contentHash,
       stale: this.stale,
-      parity: {
-        total: parity.totalFormulaCells,
-        issues: parity.issues.length,
-        unsupported: parity.unsupportedFunctions,
-        counts: parity.counts,
-        nearMatch: parity.nearMatchCount ?? parity.issues.filter((i) => i.nearMatch).length,
-        arrayCells: parity.arrayCells ?? 0,
-        unsupportedSheets: (parity.unsupportedSheets ?? []).map((s) => ({ name: s.name, kind: s.kind, formulaCount: s.formulaCount })),
-        // A new workbook has no saved values, so caveats about them do not apply.
-        caveats: basis === 'new' ? [] : (parity.provenance?.caveats ?? []),
-      },
+      // Not verified yet (or never, when too large): readOnly says so; the counts stay empty.
+      parity: parity
+        ? {
+            total: parity.totalFormulaCells,
+            issues: parity.issues.length,
+            unsupported: parity.unsupportedFunctions,
+            counts: parity.counts,
+            nearMatch: parity.nearMatchCount ?? parity.issues.filter((i) => i.nearMatch).length,
+            arrayCells: parity.arrayCells ?? 0,
+            unsupportedSheets: (parity.unsupportedSheets ?? []).map((s) => ({ name: s.name, kind: s.kind, formulaCount: s.formulaCount })),
+            // A new workbook has no saved values, so caveats about them do not apply.
+            caveats: basis === 'new' ? [] : (parity.provenance?.caveats ?? []),
+          }
+        : { total: 0, issues: 0, unsupported: [], counts: { ...NO_PARITY_COUNTS }, nearMatch: 0, arrayCells: 0, unsupportedSheets: [], caveats: [] },
       styles: wb.supports.styles,
       editedCells: 0,
       vba: { modules: vba.length, procedures: vba.reduce((n, m) => n + m.procedures.length, 0) },
@@ -198,14 +465,80 @@ export class AppSession extends EventEmitter<SessionEvents> {
       parityBasis: basis,
       dirty: false,
       formatRevision: this.formatRevision,
-      canBuild: wb.supports.ops === true,
+      canBuild: !readOnly && wb.supports.ops === true,
       draft: null,
       autoAccept: false,
+      readOnly,
     };
+  }
+
+  private closeCurrent(): void {
+    this.closeDraft();
+    this.clearHistory();
+    this.workbook?.close();
+    this.workbook = null;
+  }
+
+  /** Keep the open workbook (engine, draft, history) to go back to if the file now loading fails. */
+  private putAside(): void {
+    if (!this.workbook) return;
+    // Another file's loading view is not worth going back to.
+    if (this.summary?.readOnly?.kind === 'loading' || this.aside) return this.closeCurrent();
+    this.aside = {
+      workbook: this.workbook,
+      summary: this.summary,
+      spec: this.spec,
+      parity: this.parity,
+      contentHash: this.contentHash,
+      stale: this.stale,
+      workDir: this.workDir,
+      originalInputs: this.originalInputs,
+      edited: this.edited,
+      undoStack: this.undoStack,
+      redoStack: this.redoStack,
+      changeCount: this.changeCount,
+      savedCount: this.savedCount,
+      ownPath: this.ownPath,
+      autoAccept: this.autoAccept,
+      parityBasis: this.parityBasis,
+      draft: this.draft,
+    };
+    this.workbook = null;
+    this.draft = null;
+  }
+
+  /** The new file is open for good: what was put aside goes. */
+  private dropAside(): void {
+    const a = this.aside;
+    if (!a) return;
+    this.aside = null;
+    a.draft?.close();
+    for (const e of [...a.undoStack, ...a.redoStack]) e.dispose?.();
+    a.workbook.close();
+  }
+
+  /** A load failed: take its read-only stand-in off the screen and put back what was open before (if anything). */
+  private abandonStandIn(): void {
+    if (this.summary?.readOnly?.kind !== 'loading') return;
+    this.closeCurrent();
+    const a = this.aside;
+    this.aside = null;
+    if (a) {
+      Object.assign(this, {
+        workbook: a.workbook, summary: a.summary, spec: a.spec, parity: a.parity, contentHash: a.contentHash, stale: a.stale, workDir: a.workDir,
+        originalInputs: a.originalInputs, edited: a.edited, undoStack: a.undoStack, redoStack: a.redoStack, changeCount: a.changeCount, savedCount: a.savedCount,
+        ownPath: a.ownPath, autoAccept: a.autoAccept, parityBasis: a.parityBasis, draft: a.draft,
+      });
+    } else {
+      this.summary = null;
+      this.spec = null;
+      this.parity = null;
+      this.stale = null;
+      this.contentHash = null;
+    }
     this.emit('workbook', this.summary);
-    this.emit('spec', this.spec);
+    if (this.spec) this.emit('spec', this.spec);
     this.emitHistory();
-    return this.summary;
   }
 
   /**
@@ -259,8 +592,19 @@ export class AppSession extends EventEmitter<SessionEvents> {
   /** The parity report of the file as opened. */
   parityReport(): ParityReport {
     this.requireWorkbook();
+    const ro = this.summary?.readOnly;
+    if (ro?.kind === 'loading') throw new Error("Still verifying the workbook against Excel's saved values.");
+    if (ro?.kind === 'too-large') throw new Error('Not verified: this workbook is too large to recalculate in NextCell.');
     if (!this.parity) throw new Error('No parity report for this workbook.');
     return this.parity;
+  }
+
+  /** The workbook, if it can be edited and recalculated now (not while loading, not when too large). */
+  requireEditable(): EngineWorkbook {
+    const wb = this.requireWorkbook();
+    const ro = this.summary?.readOnly;
+    if (ro) throw new Error(ro.reason);
+    return wb;
   }
 
   get editedCells(): number {
@@ -269,7 +613,17 @@ export class AppSession extends EventEmitter<SessionEvents> {
 
   /** The engine process died after the workbook was loaded: drop it and tell the user. */
   private lost(wb: EngineWorkbook, message: string): void {
+    // The workbook put aside died: there is nothing to go back to.
+    if (this.aside?.workbook === wb) {
+      const a = this.aside;
+      this.aside = null;
+      a.draft?.close();
+      for (const e of [...a.undoStack, ...a.redoStack]) e.dispose?.();
+      return;
+    }
     if (this.workbook !== wb) return;
+    // A loading stand-in that dies (e.g. the preview runs out of memory) is the load's business: it decides what to show.
+    if (this.loading && this.summary?.readOnly?.kind === 'loading') return;
     this.workbook = null;
     this.summary = null;
     this.spec = null;
@@ -479,7 +833,7 @@ export class AppSession extends EventEmitter<SessionEvents> {
    * previous input.
    */
   async setCell(sheet: string, ref: string, input: string, opts: { coalesce?: boolean } = {}): Promise<{ changed: CellAddress[] }> {
-    const wb = this.requireWorkbook();
+    const wb = this.requireEditable();
     const s = this.canonicalSheet(sheet);
     const r = ref.replace(/\$/g, '').toUpperCase();
     if (!parseCell(r)) throw new Error(`"${ref}" is not a single cell reference`);
@@ -548,6 +902,8 @@ export class AppSession extends EventEmitter<SessionEvents> {
   }
 
   close(): void {
+    this.cancelLoad();
+    this.dropAside();
     this.closeDraft();
     this.workbook?.close();
     this.workbook = null;
@@ -563,7 +919,7 @@ export class AppSession extends EventEmitter<SessionEvents> {
    * snapshots, kept in the engine process). Atomic: on error nothing changed.
    */
   async applyOps(ops: WorkbookOp[], label: string): Promise<OpsResult> {
-    const wb = this.requireWorkbook();
+    const wb = this.requireEditable();
     if (!wb.supports.ops) throw new Error('This calculation engine cannot build or restructure workbooks.');
     const res = await wb.applyOps(ops);
     let undoId = res.undoId;
@@ -661,7 +1017,7 @@ export class AppSession extends EventEmitter<SessionEvents> {
    */
   agentApply(ops: WorkbookOp[], label: string): Promise<{ drafted: boolean; changed: CellAddress[]; written: CellAddress[] }> {
     return this.serial(async () => {
-      const base = this.requireWorkbook();
+      const base = this.requireEditable();
       if (!base.supports.ops) throw new Error('This calculation engine cannot build or restructure workbooks.');
       if (!this.draftMode) {
         const res = await this.applyOps(ops, `Agent: ${label}`);
@@ -768,7 +1124,7 @@ export class AppSession extends EventEmitter<SessionEvents> {
 
   // ---------- saving ----------
   async savePrepare(): Promise<SavePrepare> {
-    const wb = this.requireWorkbook();
+    const wb = this.requireEditable();
     const s = this.summary!;
     const preview = await wb.savePreview();
     const macro = preview.macroEnabled || /\.xlsm$/i.test(s.path);
@@ -792,7 +1148,7 @@ export class AppSession extends EventEmitter<SessionEvents> {
    * the session continues on the saved file (undo history and the draft are kept).
    */
   async saveTo(target: string, opts: { allowOriginal?: boolean } = {}): Promise<SaveOutcome> {
-    const wb = this.requireWorkbook();
+    const wb = this.requireEditable();
     const s = this.summary!;
     const path = resolvePath(target);
     if (!/\.xlsx$/i.test(path)) throw new Error('NextCell saves .xlsx files only.');

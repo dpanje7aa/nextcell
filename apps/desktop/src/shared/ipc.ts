@@ -106,6 +106,24 @@ export interface WorkbookSummary {
   draft?: DraftInfo | null;
   /** New workbooks only, set by the user: agent changes skip the draft. */
   autoAccept?: boolean;
+  /**
+   * The workbook shown is read-only: 'loading' while the full workbook loads and is verified
+   * (the values Excel saved are shown), 'too-large' when it cannot be recalculated in NextCell at
+   * all. reason is a short plain-language sentence for disabled controls.
+   */
+  readOnly?: { kind: 'loading' | 'too-large'; reason: string } | null;
+}
+
+/** Where opening a file has got to (push 'load-progress'; null when nothing is loading). */
+export interface LoadStatus {
+  path: string;
+  fileName: string;
+  phase: 'unzip' | 'read' | 'engine' | 'calculate' | 'verify';
+  /** 1-based; steps is 5 (four engine steps, then the check against the saved values). */
+  step: number;
+  steps: number;
+  /** The step in plain words, e.g. "calculating formulas". */
+  label: string;
 }
 
 /** The agent's unaccepted changes (main/draft.ts). */
@@ -233,7 +251,7 @@ export interface RendererApi {
   openDialog(): Promise<WorkbookSummary | null>;
   openPath(path: string): Promise<WorkbookSummary>;
   getPathForFile(file: File): string;
-  getState(): Promise<{ workbook: WorkbookSummary | null; spec: DashboardSpec | null; history: HistoryState; agent: AgentStatus; revision: number; confirms: ConfirmRequest[] }>;
+  getState(): Promise<{ workbook: WorkbookSummary | null; spec: DashboardSpec | null; history: HistoryState; agent: AgentStatus; revision: number; confirms: ConfirmRequest[]; loadStatus: LoadStatus | null }>;
   getCells(sheet: string, range: string): Promise<CellData[][]>;
   getCell(sheet: string, ref: string): Promise<CellData>;
   /** Resolve a binding ref (qualified range, sheet name or defined name). */
@@ -316,6 +334,8 @@ export interface RendererApi {
   on(channel: 'focus-cell', cb: (a: CellAddress) => void): () => void;
   /** The calc engine process died; the message says what happened. */
   on(channel: 'engine-error', cb: (message: string) => void): () => void;
+  /** Progress of opening a file (null when it finished, failed or was cancelled). */
+  on(channel: 'load-progress', cb: (s: LoadStatus | null) => void): () => void;
   on(channel: 'agent-permission', cb: (r: AgentPermissionRequest) => void): () => void;
   on(channel: 'agent-permission-closed', cb: (c: AgentPermissionClosed) => void): () => void;
   on(channel: 'agent-catalog', cb: (c: AgentCatalog) => void): () => void;
@@ -323,5 +343,5 @@ export interface RendererApi {
   on(channel: 'file-command', cb: (cmd: 'new' | 'save' | 'save-as') => void): () => void;
 }
 
-export const PUSH_CHANNELS = ['spec', 'cells', 'history', 'workbook', 'agent-event', 'agent-status', 'confirm', 'confirm-closed', 'focus-cell', 'engine-error', 'agent-permission', 'agent-permission-closed', 'agent-catalog', 'file-command'] as const;
+export const PUSH_CHANNELS = ['spec', 'cells', 'history', 'workbook', 'agent-event', 'agent-status', 'confirm', 'confirm-closed', 'focus-cell', 'engine-error', 'load-progress', 'agent-permission', 'agent-permission-closed', 'agent-catalog', 'file-command'] as const;
 export type PushChannel = (typeof PUSH_CHANNELS)[number];

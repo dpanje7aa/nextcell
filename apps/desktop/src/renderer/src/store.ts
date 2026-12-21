@@ -1,6 +1,6 @@
 /** Tiny global store (useSyncExternalStore) for renderer state. */
 import { useSyncExternalStore } from 'react';
-import type { AgentEvent, AgentStatus, CellAddress, ConfirmRequest, HistoryState, WorkbookSummary } from '@shared/ipc';
+import type { AgentEvent, AgentStatus, CellAddress, ConfirmRequest, HistoryState, LoadStatus, WorkbookSummary } from '@shared/ipc';
 import type { DashboardSpec } from '@shared/spec';
 import { extractRefs } from '@shared/formulaLexer';
 import { addrKey } from '@shared/a1';
@@ -46,6 +46,8 @@ export interface State {
   /** Increments to ask sheet views to scroll to the selection. */
   reveal: number;
   loading: boolean;
+  /** Where opening a file has got to (main process; null when nothing is loading). */
+  loadStatus: LoadStatus | null;
   openError: string | null;
   // ---- agents and highlight-to-agent (see lib/selection.ts, components/ChatPanel.tsx)
   /** What is selected on the dashboard, in a sheet view or in a chart. */
@@ -91,6 +93,7 @@ let state: State = {
   focusFormula: 0,
   reveal: 0,
   loading: false,
+  loadStatus: null,
   openError: null,
   picks: NO_PICKS,
   chips: [],
@@ -205,4 +208,14 @@ export function applyAgentEvent(e: AgentEvent, live = true): void {
     }
     return { chat };
   });
+}
+
+/**
+ * Why the workbook cannot be edited right now (still loading, or too large to recalculate), or
+ * null. Controls that need the calculation engine are disabled with this as their reason.
+ */
+export function useReadOnly(): { kind: 'loading' | 'too-large'; reason: string; short: string } | null {
+  const ro = useStore((s) => s.workbook?.readOnly ?? null);
+  if (!ro) return null;
+  return { ...ro, short: ro.kind === 'loading' ? 'Available once the workbook has loaded' : 'Unavailable: too large to recalculate in NextCell' };
 }

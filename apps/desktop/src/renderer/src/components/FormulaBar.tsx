@@ -3,12 +3,12 @@
  * by outlines in the grids), Enter commits, Esc cancels.
  */
 import { useEffect, useRef, useState } from 'react';
-import { EditorState, Prec, RangeSetBuilder } from '@codemirror/state';
+import { Compartment, EditorState, Prec, RangeSetBuilder } from '@codemirror/state';
 import { Decoration, EditorView, keymap, placeholder, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { tokenize } from '@shared/formulaLexer';
 import type { CellData } from '@shared/ipc';
-import { getState, setState, useStore } from '../store';
+import { getState, setState, useReadOnly, useStore } from '../store';
 
 const marks = new Map<string, Decoration>();
 const mark = (cls: string) => {
@@ -60,9 +60,14 @@ function inputOf(c: CellData | null): string {
   return String(c.value);
 }
 
+/** Read-only while the workbook loads (formulas can still be read and selected). */
+const editable = new Compartment();
+const editableExt = (on: boolean) => [EditorState.readOnly.of(!on), EditorView.contentAttributes.of({ 'aria-readonly': on ? 'false' : 'true' })];
+
 export function FormulaBar() {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
+  const ro = useReadOnly();
   const selection = useStore((s) => s.selection);
   const revision = useStore((s) => s.revision);
   const focusFormula = useStore((s) => s.focusFormula);
@@ -85,7 +90,7 @@ export function FormulaBar() {
     const text = v.state.doc.toString();
     setDirty(false);
     v.contentDOM.blur();
-    if (text === committed.current) return;
+    if (text === committed.current || getState().workbook?.readOnly) return;
     try {
       await window.api.setCell(sel.sheet, sel.ref, text);
       setError(null);
@@ -117,6 +122,7 @@ export function FormulaBar() {
           keymap.of([...defaultKeymap, ...historyKeymap]),
           EditorState.transactionFilter.of((tr) => (tr.newDoc.lines > 1 ? [] : tr)),
           refColours,
+          editable.of(editableExt(true)),
           placeholder('Select a cell to see or edit its formula'),
           EditorView.contentAttributes.of({ 'data-testid': 'formula-editor', 'aria-label': 'Formula' }),
           EditorView.updateListener.of((u) => {
@@ -165,6 +171,10 @@ export function FormulaBar() {
   }, [selection?.sheet, selection?.ref]);
 
   useEffect(() => {
+    view.current?.dispatch({ effects: editable.reconfigure(editableExt(!ro)) });
+  }, [!!ro]);
+
+  useEffect(() => {
     if (focusFormula && view.current) {
       view.current.focus();
       view.current.dispatch({ selection: { anchor: view.current.state.doc.length } });
@@ -178,6 +188,11 @@ export function FormulaBar() {
       </div>
       <div className="fx">fx</div>
       <div className="fbar-editor" ref={host} />
+      {ro && (
+        <span className="fbar-readonly" data-testid="formula-readonly" title={ro.reason}>
+          read-only
+        </span>
+      )}
       {error ? (
         <div className="fbar-hint" style={{ color: 'var(--neg)' }} data-testid="formula-error">
           {error}
