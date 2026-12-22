@@ -14,6 +14,11 @@
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0F172A">
 </p>
 
+<p align="center">
+  <a href="https://github.com/dpanje7aa/nextcell/releases/latest"><b>Download for macOS</b></a>
+  · <a href="#download">install notes</a>
+</p>
+
 ![A dashboard NextCell built from a 17-sheet valuation workbook](apps/desktop/screenshots/damodaran-light-top.png)
 
 NextCell is a macOS desktop app for people who live in old Excel models. You open a
@@ -23,9 +28,32 @@ re-typed. Every formula keeps running in a real spreadsheet engine, and every re
 checked against the values saved in the file, so you can see exactly which numbers match
 Excel and which do not.
 
-> **Status:** a working prototype, run from source. It is not packaged, signed or
-> notarised, and it has only been exercised on public test workbooks. Read
+> **Status:** a working prototype. The installers are not signed with an Apple Developer ID
+> or notarised, and the app has only been exercised on public test workbooks. Read
 > [Known limits](#known-limits) before relying on a number.
+
+## Download
+
+Get the latest installer from the
+[releases page](https://github.com/dpanje7aa/nextcell/releases/latest):
+
+| Your Mac | File |
+|---|---|
+| Apple silicon (M1 or later) | `NextCell-<version>-arm64.dmg` |
+| Intel | `NextCell-<version>-x64.dmg` (built, but not yet run on an Intel Mac) |
+
+Because the build is not signed with an Apple Developer ID, macOS blocks a downloaded copy.
+Drag NextCell to Applications, then run this once in Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/NextCell.app
+```
+
+To let the agent build dashboards you also need the
+[Claude Code CLI](https://claude.com/claude-code) installed and logged in. Builds of the
+latest commit on `main` are kept for 14 days as the `NextCell-mac` artifact of each
+[Build run](https://github.com/dpanje7aa/nextcell/actions/workflows/build.yml?query=branch%3Amain)
+(GitHub sign-in required).
 
 ## What it does
 
@@ -98,7 +126,7 @@ badge saying which case you are in.
 data before they reach the agent, and anything the agent writes on the dashboard is marked
 as written by the agent. An agent's change to a cell needs your approval.
 
-## Quick start
+## Run from source
 
 Requirements: macOS, Node.js 26, pnpm 12, and the
 [Claude Code CLI](https://claude.com/claude-code) installed and logged in if you want the
