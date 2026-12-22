@@ -72,7 +72,11 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: pnpm ${{ steps.sign.outputs.script }}
+        # An unset secret arrives as an empty string, and electron-builder reads an empty
+        # CSC_LINK as a certificate path (the project folder) instead of "no certificate".
+        run: |
+          if [ -z "$CSC_LINK" ]; then unset CSC_LINK CSC_KEY_PASSWORD; fi
+          pnpm ${{ steps.sign.outputs.script }}
 
       - name: Smoke-test the packaged app
         working-directory: apps/desktop
