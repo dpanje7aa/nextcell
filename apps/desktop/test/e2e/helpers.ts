@@ -20,8 +20,11 @@ export function tempDir(prefix = 'nextcell-e2e-'): string {
 
 export async function launch(opts: { userData?: string; env?: Record<string, string> } = {}): Promise<Launched> {
   const userData = opts.userData ?? tempDir();
+  // PACKAGED_APP: path to the executable inside a packaged NextCell.app (see packaged.spec.ts).
+  const packaged = process.env.PACKAGED_APP;
   const app = await electron.launch({
-    args: [join(ROOT, 'out/main/index.js')],
+    ...(packaged ? { executablePath: packaged } : {}),
+    args: packaged ? [] : [join(ROOT, 'out/main/index.js')],
     cwd: ROOT,
     env: {
       ...(process.env as Record<string, string>),

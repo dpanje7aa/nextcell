@@ -324,9 +324,11 @@ app.whenReady().then(async () => {
       },
     }),
   );
+  // Packaged: resources are unpacked from the archive (asarUnpack) because agents open them by path.
+  const resourcesDir = join(__dirname, '../../resources').replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked');
   agents = setupAgents({
     dataDir,
-    resourcesDir: join(__dirname, '../../resources'),
+    resourcesDir,
     push,
     focusWindow: () => win?.focus(),
     canAsk: () => Boolean(win && !win.isDestroyed()),
@@ -369,7 +371,7 @@ app.whenReady().then(async () => {
   });
 
   // Test/diagnostic hooks reachable via Playwright's electronApp.evaluate.
-  (globalThis as Record<string, unknown>).__app = { session, mcp, agent, openWorkbook, newWorkbook, saveCommit, confirms, agents };
+  (globalThis as Record<string, unknown>).__app = { session, mcp, agent, openWorkbook, newWorkbook, saveCommit, confirms, agents, resourcesDir };
 
   registerIpc();
   buildMenu();

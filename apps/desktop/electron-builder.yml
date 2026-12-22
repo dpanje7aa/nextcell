@@ -1,0 +1,40 @@
+# Installer build (run `pnpm package:mac` after `pnpm build`).
+appId: app.nextcell.desktop
+productName: NextCell
+copyright: Copyright © 2026 Dinesh Panjeta
+directories:
+  output: release
+  buildResources: resources/icon
+files:
+  - out/**
+  - resources/**
+  - package.json
+  - "!**/*.map"
+  # The engine library ships only its built output.
+  - "!node_modules/@app/calc-core/{src,scripts,test}/**"
+  - "!node_modules/@app/calc-core/*.md"
+# Files that other programs open by path (the agent's tool bridge, bundled skills) and the
+# native engine must be real files on disk, not entries inside the archive.
+asarUnpack:
+  - resources/**
+  - "**/*.node"
+mac:
+  category: public.app-category.finance
+  icon: resources/icon/icon.icns
+  target:
+    - dmg
+    - zip
+  # Signed and notarised only when CSC_LINK / APPLE_* are set (see .github/workflows/build.yml);
+  # otherwise ad-hoc signed so it runs on Apple silicon.
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: resources/entitlements.mac.plist
+  entitlementsInherit: resources/entitlements.mac.plist
+  fileAssociations:
+    - ext: [xlsx, xlsm]
+      name: Excel Workbook
+      role: Viewer
+dmg:
+  artifactName: NextCell-${version}-${arch}.dmg
+artifactName: NextCell-${version}-${arch}.${ext}
+publish: null

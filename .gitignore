@@ -10,3 +10,4 @@ playwright-report/
 *.tmp.ts
 .env
 .env.*
+release/

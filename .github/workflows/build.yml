@@ -1,0 +1,96 @@
+name: Build
+
+# Every push and pull request: typecheck, unit tests, package the Mac app and smoke-test it.
+# A tag like v0.1.0 also publishes the installers as a GitHub release.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-latest # Apple silicon
+    timeout-minutes: 40
+    permissions:
+      contents: write # create the release on a tag
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        # pnpm refuses to finish while dependency build scripts await approval; none are needed
+        # (the engine ships prebuilt, Electron is fetched in the next step).
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Fetch the Electron binary (for the smoke test)
+        working-directory: apps/desktop
+        run: node node_modules/electron/install.js
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Engine tests
+        working-directory: packages/calc-core
+        # The scale tests assert wall-clock budgets measured on a developer machine.
+        run: pnpm exec vitest run --exclude test/scale.test.ts
+
+      - name: Desktop unit tests
+        working-directory: apps/desktop
+        run: pnpm build && pnpm test
+
+      - name: Decide how to sign
+        id: sign
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+        run: |
+          if [ -n "$CSC_LINK" ]; then echo "script=package:mac" >> "$GITHUB_OUTPUT"; else echo "script=package:mac:adhoc" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Package (dmg and zip, Apple silicon and Intel)
+        working-directory: apps/desktop
+        env:
+          # Developer ID certificate (.p12, base64) and its password: signs the app when set.
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          # Apple ID details: notarises the signed app when set.
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: pnpm ${{ steps.sign.outputs.script }}
+
+      - name: Smoke-test the packaged app
+        working-directory: apps/desktop
+        env:
+          PACKAGED_APP: ${{ github.workspace }}/apps/desktop/release/mac-arm64/NextCell.app/Contents/MacOS/NextCell
+        run: pnpm exec playwright test test/e2e/packaged.spec.ts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NextCell-mac
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" apps/desktop/release/*.dmg apps/desktop/release/*.zip --title "NextCell $GITHUB_REF_NAME" --generate-notes
