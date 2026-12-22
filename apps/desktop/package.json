@@ -1,6 +1,9 @@
 {
   "name": "@app/desktop",
   "private": true,
+  "productName": "NextCell",
+  "author": "Dinesh Panjeta",
+  "license": "MIT",
   "version": "0.1.0",
   "description": "Excel workbook to interactive dashboard, built by Claude Code",
   "main": "./out/main/index.js",
@@ -10,6 +13,9 @@
     "build": "pnpm --filter @app/calc-core build && electron-vite build",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.e2e.json",
+    "package:mac": "pnpm build && electron-builder --mac --arm64 --x64 --publish never",
+    "package:mac:adhoc": "pnpm build && electron-builder --mac --arm64 --x64 --publish never -c.mac.identity=-",
+    "package:dir": "pnpm build && electron-builder --mac --dir --publish never -c.mac.identity=-",
     "test": "vitest run",
     "test:e2e": "pnpm build && playwright test",
     "test:live": "pnpm build && LIVE=1 playwright test test/e2e/live.spec.ts"
@@ -40,6 +46,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
     "electron": "45.8.2",
+    "electron-builder": "^26.18.0",
     "electron-vite": "6.0.0",
     "typescript": "7.1.2",
     "vite": "8.4.4",

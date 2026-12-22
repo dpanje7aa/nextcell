@@ -117,6 +117,25 @@ inside `apps/desktop`. Then use **Open…** or drop a workbook on the window. Ea
 is capped at $2 by default. Settings and environment variables are documented in
 [apps/desktop/README.md](apps/desktop/README.md).
 
+## Installers
+
+```sh
+cd apps/desktop
+pnpm package:mac:adhoc   # release/NextCell-<version>-arm64.dmg and -x64.dmg (plus .zip)
+pnpm package:dir         # just the .app, quicker, for checking a build
+```
+
+[GitHub Actions](.github/workflows/build.yml) does the same on every push and keeps the
+installers as a build artifact for 14 days; pushing a tag such as `v0.1.0` publishes them as
+a release. The packaged app is then smoke-tested: it must open a workbook with the real engine.
+
+Builds are **not signed with an Apple Developer ID** until these repository secrets are set:
+`CSC_LINK` and `CSC_KEY_PASSWORD` (the certificate), and `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` (notarisation). Until then macOS blocks a
+downloaded copy; to run one anyway, move it to Applications and run
+`xattr -dr com.apple.quarantine /Applications/NextCell.app`. The Intel build is produced but
+has not been run on an Intel Mac.
+
 ## Tests
 
 ```sh
@@ -126,7 +145,7 @@ cd apps/desktop && pnpm test:e2e    # Playwright + Electron; opens real windows
 pnpm --filter @app/calc-core exec tsx scripts/parity-all.ts   # parity on every fixture
 ```
 
-At the last full run: 232 engine tests, 86 app unit tests, and 39 end-to-end tests passing
+At the last full run: 386 engine tests, 100 app unit tests, and 41 end-to-end tests passing
 with 1 skipped (a live agent run, which spends real money and only runs with `LIVE=1`).
 
 ## Known limits
